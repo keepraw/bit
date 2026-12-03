@@ -1,0 +1,19 @@
+# Deployment settings and credentials
+.env
+.env.*
+!.env.example
+rclone.conf
+
+# Runtime data
+data/
+backups/
+caddy-data/
+caddy-config/
+
+# Database and backup artifacts
+*.sqlite3
+*.sqlite3-*
+*.tar.gz
+*.tar.gz.image
+*.partial
+*.bundle

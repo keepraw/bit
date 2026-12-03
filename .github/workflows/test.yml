@@ -1,0 +1,21 @@
+name: Shell tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Bash syntax
+        run: |
+          bash -n Bitwarden.sh
+          bash -n tests/update.sh
+      - name: Test deployment and update flows
+        run: bash tests/update.sh
