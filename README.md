@@ -146,6 +146,71 @@ df -h .
 
 回退会丢失该快照之后的服务端更改，操作前务必保留故障现场。固定旧镜像后，一键升级也会沿用该引用；问题解决后再自行调整目标版本。
 
+## 系统重装后的恢复（重要）
+
+**恢复备份文件不等于恢复 Docker 容器和镜像。** 本项目的每日备份及升级前快照包含部署配置和 `data/`，但不包含 Docker Engine 数据目录、已创建的容器或镜像。重装系统后，如果只把 `/opt/vaultwarden` 恢复回来，Docker 中仍然可能没有任何容器。此时直接运行脚本的默认命令或 `update`，会报：
+
+```text
+[Bitwarden] ERROR: Expected exactly one existing Vaultwarden container.
+```
+
+这是因为 `update` **只负责升级已经创建并运行的部署，不负责首次重建容器**；该检查会在修改数据或更新镜像之前退出。
+
+### 恢复步骤
+
+以下以默认目录 `/opt/vaultwarden` 为例；使用自定义目录时，请将命令中的路径替换为原来的 `INSTALL_DIR`。
+
+1. **先安装 Docker Engine 和 Docker Compose v2 插件，并启动 Docker。** Debian / Ubuntu 可按 [Docker 官方安装说明](https://docs.docker.com/engine/install/) 操作。确认以下命令正常：
+
+   ```bash
+   systemctl enable --now docker
+   docker info
+   docker compose version
+   ```
+
+2. **恢复完整的部署配置和数据目录。** 如果使用本项目生成的每日备份或升级前快照，先检查归档，再解压到原安装目录：
+
+   ```bash
+   tar -tzf /path/to/vaultwarden-backup.tar.gz
+   install -d -m 0750 /opt/vaultwarden
+   tar -xzf /path/to/vaultwarden-backup.tar.gz -C /opt/vaultwarden
+   ```
+
+   确认以下内容均已恢复：`.env`、`compose.yaml`、`Caddyfile` 和整个 `data/` 目录。**必须恢复整个 `data/`，包括 SQLite 的 `db.sqlite3-wal`、`db.sqlite3-shm`（如果存在）、附件、Send 文件和 RSA 密钥；不要只挑出 `db.sqlite3` 单独复制。** 首次启动前建议再对恢复后的 `data/` 做一份本地副本：
+
+   ```bash
+   umask 077
+   tar -czf "/root/vaultwarden-before-first-start-$(date +%Y%m%d-%H%M%S).tar.gz" -C /opt/vaultwarden data
+   ```
+
+3. **重新拉取镜像并创建容器。** 这是重装系统后必须执行的一步：
+
+   ```bash
+   cd /opt/vaultwarden
+   docker compose config --quiet
+   docker compose pull
+   docker compose up -d
+   docker compose ps -a
+   ```
+
+   `docker compose pull` 会重新下载配置中声明的镜像；`docker compose up -d` 会根据恢复的 `compose.yaml` 创建并启动 `vaultwarden` 和 `caddy` 容器，数据仍挂载到恢复的 `./data`。确认两个服务都已启动后，再访问网站检查登录、密码库和附件。
+
+4. **之后再使用本项目升级脚本。**
+
+   ```bash
+   bash /root/Bitwarden.sh update
+   ```
+
+   如果第 3 步已经拉取并启动了当前配置所指向的最新镜像，这次 `update` 可能提示已经是最新版本并正常结束；后续版本升级再使用该命令即可。
+
+### 恢复时的注意事项
+
+- 每日备份和升级前快照都不是整机镜像：它们不会恢复 Docker、容器、镜像、rclone 配置或 Docker 的其他系统状态。
+- 本项目的归档不包含 `caddy-data/` 和 `caddy-config/`。如果没有单独备份并恢复这两个目录，Caddy 会在域名解析正确且 80/443 端口可达时重新申请 HTTPS 证书。
+- `docker compose ps -a` 为空时，说明容器尚未创建；先执行第 3 步，**不要反复运行 `Bitwarden.sh update`**。
+- 恢复后首次启动会使用 `compose.yaml` 当前声明的镜像标签（默认 `latest`）。新版本可能迁移数据库，因此首次启动前务必保留恢复数据的独立副本。
+- 不要运行 `docker compose down -v`，也不要删除或清空 `data/` 来解决容器识别错误。
+
 ## 创建账户后关闭注册
 
 ```bash
