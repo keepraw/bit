@@ -66,5 +66,5 @@ Bash、Docker Engine、Docker Compose v2、Vaultwarden（本地 SQLite）、宿�
 
 ### 本项目的特殊约定
 - 站点文件由 `Bitwarden.sh` 按 `.env` 里的 `DOMAIN` 生成：域名在安装时填写，安装入口只下载一个脚本。宿主机只保留 `/etc/caddy/sites/vaultwarden.caddy`。
-- README 章节顺序的通用规则只约束新项目；本项目不重排已有 README，只更新受部署行为变化影响的说明。
+- README 和 DEPLOY.md 面向非工程师，保持简短：README 不超过 100 行，DEPLOY.md 不超过 130 行；同一件事只写在一处；不写脚本内部实现。
 - Vaultwarden 使用 `latest`；升级比较实际镜像 ID，记录旧镜像 digest（无 digest 时记录 ID）。

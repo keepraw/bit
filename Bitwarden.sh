@@ -38,13 +38,12 @@ trap on_error ERR
 
 usage() {
   cat <<'EOF_USAGE'
-Usage: bash Bitwarden.sh [install|update|auto|migrate-caddy|--help]
+Usage: bash Bitwarden.sh [install|update|auto|--help]
        bash Bitwarden.sh restore-config /path/to/vaultwarden-backup.tar.gz
 
   auto     Install if INSTALL_DIR does not exist; otherwise update (default).
   install  Create a fresh deployment; refuse to overwrite an existing directory.
   update   Update Vaultwarden only; require an existing deployment. Alias: upgrade.
-  migrate-caddy   Back up and switch an existing two-service deployment to host Caddy.
   restore-config  Restore an archive to an absent/empty directory on a host without Vaultwarden containers.
 
 INSTALL_DIR defaults to /opt/vaultwarden. Updates do not prompt for a domain or
@@ -130,7 +129,7 @@ require_no_vaultwarden() {
     if [[ "${source%.git}" == https://github.com/dani-garcia/vaultwarden ]]; then service=vaultwarden; fi
     case "$service|$image" in
       vaultwarden\|*|*\|vaultwarden/server|*\|vaultwarden/server[:@]*|*\|*/vaultwarden/server|*\|*/vaultwarden/server[:@]*)
-        fail "An existing Vaultwarden container was found (including stopped containers). Use 'update' or 'migrate-caddy'." ;;
+        fail "An existing Vaultwarden container was found (including stopped containers). Use 'update'." ;;
     esac
   done <<< "$containers"
 }
@@ -228,13 +227,12 @@ update_deployment() {
   [[ "$compose_help" == *--wait-timeout* ]] || fail "Update Docker Compose first; 'up --wait-timeout' is required."
   docker info >/dev/null 2>&1 || fail "Docker is not running or is inaccessible."
 
-  acquire_update_lock
-  compose "$install_dir" config --quiet
   services=$(compose "$install_dir" config --services)
   if grep -Fxq caddy <<< "$services"; then
-    [[ -f "$install_dir/Caddyfile" && ! -L "$install_dir/Caddyfile" ]] || fail "Expected a regular file at $install_dir/Caddyfile."
-    members=(.env Caddyfile compose.yaml data)
+    fail "This is a legacy layout. This version no longer supports it. Use 'migrate-caddy' from this repository's history."
   fi
+  acquire_update_lock
+  compose "$install_dir" config --quiet
   container_id=$(running_sqlite_container "$install_dir")
 
   previous_image=$(docker container inspect --format '{{.Image}}' "$container_id")
@@ -537,144 +535,17 @@ convert_legacy_compose() {
 # Check the complete gzip stream and the required entries before extracting.
 # A project backup contains regular configuration files and a local SQLite tree.
 check_archive() {
-  local archive=$1 legacy=${2:-no}
+  local archive=$1
   [[ -f "$archive" ]] || fail "Backup archive not found: $archive"
   gzip -t -- "$archive" && LC_ALL=C tar --numeric-owner --quoting-style=escape -tvzf "$archive" |
-    awk -v legacy="$legacy" '
+    awk '
       NF == 6 && $6 == ".env"        { env++; if (!/^-/) bad=1 }
       NF == 6 && $6 == "compose.yaml" { compose++; if (!/^-/) bad=1 }
-      NF == 6 && $6 == "Caddyfile" && /^-/ { caddy++ }
       NF == 6 && $6 == "data/" && /^d/ { dir++ }
       NF == 6 && $6 == "data/db.sqlite3" && /^-/ { db++ }
       $6 ~ /^data\// && !/^[-d]/ { bad = 1 }
-      END { exit !(env == 1 && compose == 1 && dir == 1 && db == 1 && !bad && (legacy != "yes" || caddy == 1)) }
+      END { exit !(env == 1 && compose == 1 && dir == 1 && db == 1 && !bad) }
     ' || fail "Incomplete or invalid SQLite backup: $archive"
-}
-
-# These variables belong to the active migrate_caddy call. Keep the saved files
-# outside sites/*.caddy, including when rollback needs manual intervention.
-finish_migration() {
-  local rc=$? failed=false safe=true id status
-  trap - EXIT ERR
-  trap '' INT TERM
-  set +e
-  if (( rc != 0 )) && [[ "$editing" == true ]]; then
-    log "Switch failed; restoring the previous deployment from $scratch."
-    if [[ "$new_attempted" == true ]]; then
-      id=$(compose "$install_dir" ps -a -q vaultwarden) || safe=false
-      if [[ -n "$id" && "$id" != "$original_id" ]]; then
-        compose "$install_dir" rm --stop --force vaultwarden || safe=false
-      fi
-    fi
-    cp -p -- "$scratch/compose.yaml" "$install_dir/compose.yaml" || safe=false
-    cp -p -- "$scratch/Caddyfile" "$install_dir/Caddyfile" || safe=false
-    cp -p -- "$scratch/backup.sh" "$BACKUP_PROGRAM" || failed=true
-    if [[ -f "$scratch/site.caddy" ]]; then
-      cp -p -- "$scratch/site.caddy" "$CADDY_SITE" || failed=true
-    else
-      rm -f -- "$CADDY_SITE" || failed=true
-    fi
-    if [[ "$host_touched" == true ]]; then
-      if [[ "$host_active" == true ]]; then reload_caddy || failed=true
-      else systemctl stop caddy || failed=true
-      fi
-    fi
-    if [[ "$cutover" == true && "$safe" == true ]]; then
-      compose "$install_dir" up -d --no-deps --pull never --wait --wait-timeout "$UPDATE_WAIT_TIMEOUT" vaultwarden || failed=true
-      compose "$install_dir" start caddy || failed=true
-      status=$(alive_status "$domain" 10) && [[ "$status" == 200 ]] || failed=true
-    fi
-    if [[ "$safe" != true || "$failed" == true ]]; then
-      log "WARNING: Rollback could not be verified. Saved files: $scratch"
-      log "Previous host Caddy active: $host_active. See DEPLOY.md (升级) for manual recovery."
-      exit "$rc"
-    fi
-    log "Previous configuration and services restored."
-  fi
-  rm -rf -- "$scratch"
-  exit "$rc"
-}
-
-migrate_caddy() {
-  local install_dir=$1 services original_id previous_image image_reference domain backup_dir file archive=""
-  local backup_ok=true host_active=false editing=false cutover=false new_attempted=false host_touched=false scratch id
-  local -A before=()
-  umask 077
-  export COMPOSE_REMOVE_ORPHANS=0
-  for file in .env compose.yaml Caddyfile; do
-    [[ -f "$install_dir/$file" && ! -L "$install_dir/$file" ]] || fail "Expected a legacy deployment with $install_dir/$file."
-  done
-  [[ -d "$install_dir/data" && ! -L "$install_dir/data" ]] || fail "Expected local data in $install_dir/data."
-  services=$(compose "$install_dir" config --services)
-  [[ "$services" == $'vaultwarden\ncaddy' || "$services" == $'caddy\nvaultwarden' ]] || fail "Expected the original vaultwarden and caddy services."
-  original_id=$(running_sqlite_container "$install_dir")
-  domain=$(saved_domain "$install_dir")
-  # Read the installed job's shell-quoted settings in its own shell: its
-  # RCLONE_REMOTE may differ from this installer's read-only default.
-  backup_dir=$(bash -euc '
-    source "$1"
-    [[ "$(cd -- "$INSTALL_DIR" && pwd -P)" == "$2" ]]
-    printf "%s\n" "$BACKUP_DIR"
-  ' bash "$BACKUP_DEFAULT" "$install_dir") || fail "Cannot read a backup job targeting $install_dir."
-  for file in "$backup_dir"/vaultwarden-full-*.tar.gz; do
-    if [[ -f "$file" ]]; then before["$file"]=1; fi
-  done
-
-  log "Running the installed full backup (including upload) before switching..."
-  systemctl start vaultwarden-backup.service || backup_ok=false
-  # The backup job takes this same lock and can exit zero without making a backup.
-  acquire_update_lock
-  if [[ "$(docker container inspect --format '{{.State.Running}}' "$original_id")" != true ]]; then
-    compose "$install_dir" start vaultwarden
-  fi
-  [[ "$backup_ok" == true ]] || fail "Full backup failed. The legacy deployment has not been changed."
-  for file in "$backup_dir"/vaultwarden-full-*.tar.gz; do
-    if [[ -f "$file" && ! ${before[$file]+old} ]]; then
-      [[ -z "$archive" ]] || fail "Cannot identify a single new full backup."
-      archive=$file
-    fi
-  done
-  [[ -n "$archive" ]] || fail "No new full backup was created. The legacy deployment has not been changed."
-  check_archive "$archive" yes
-  log "Verified pre-switch full backup: $archive"
-
-  require_host_caddy
-  if systemctl is-active --quiet caddy; then host_active=true; fi
-  port_is_in_use 8100 && fail "TCP port 8100 is already in use."
-  [[ ! -L "$CADDY_SITE" && ( ! -e "$CADDY_SITE" || -f "$CADDY_SITE" ) ]] || fail "Expected a regular site file at $CADDY_SITE."
-  [[ "$(running_sqlite_container "$install_dir")" == "$original_id" ]] || fail "Vaultwarden changed during backup; retry."
-  previous_image=$(docker container inspect --format '{{.Image}}' "$original_id")
-  image_reference=$(compose "$install_dir" config --images vaultwarden)
-  [[ "$(docker image inspect --format '{{.Id}}' "$image_reference")" == "$previous_image" ]] || \
-    fail "The saved image reference no longer names the running image. Finish or recover the normal update before switching."
-
-  scratch=$(mktemp -d "$backup_dir/.vaultwarden-switch.XXXXXXXX")
-  trap finish_migration EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  cp -p -- "$install_dir/compose.yaml" "$install_dir/Caddyfile" "$scratch/"
-  cp -p -- "$BACKUP_PROGRAM" "$scratch/backup.sh"
-  if [[ -f "$CADDY_SITE" ]]; then cp -p -- "$CADDY_SITE" "$scratch/site.caddy"; fi
-  printf '%s\n' "$host_active" > "$scratch/host-active"
-
-  editing=true
-  convert_legacy_compose "$install_dir"
-  write_site "$domain"
-  write_backup_script
-  id=$(compose "$install_dir" ps -a -q vaultwarden)
-  [[ -z "$id" || "$id" == "$original_id" ]] || fail "The new Compose project already has a different Vaultwarden container."
-  cutover=true
-  compose_file "$install_dir" "$scratch/compose.yaml" stop caddy
-  compose_file "$install_dir" "$scratch/compose.yaml" stop vaultwarden
-  new_attempted=true
-  compose "$install_dir" up -d --no-deps --pull never --wait --wait-timeout "$UPDATE_WAIT_TIMEOUT" vaultwarden
-  host_touched=true
-  if [[ "$host_active" != true ]]; then systemctl start caddy; fi
-  reload_caddy
-  wait_alive "$domain"
-  rm -- "$install_dir/Caddyfile"
-  log "Switched https://$domain to host Caddy. Legacy certificate directories were retained."
-  finish_migration
 }
 
 restore_config() {
@@ -802,7 +673,7 @@ main() {
   fi
   case "$action" in
     -h|--help|help) usage; return ;;
-    auto|install|update|migrate-caddy|restore-config) ;;
+    auto|install|update|restore-config) ;;
     upgrade) action=update ;;
     *) fail "Unknown command: $action. Run with --help for usage." ;;
   esac
@@ -824,7 +695,6 @@ main() {
   case "$action" in
     install) install_deployment "$install_dir" ;;
     update) update_deployment "$install_dir" ;;
-    migrate-caddy) migrate_caddy "$install_dir" ;;
     restore-config) restore_config "$install_dir" "$2" ;;
   esac
 }
