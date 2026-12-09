@@ -1,6 +1,6 @@
 # Vaultwarden 一键部署与升级
 
-使用 `Bitwarden.sh` 部署 Vaultwarden + Caddy 自动 HTTPS，配置每日 rclone 备份；以后再次运行同一条命令，即可升级 Vaultwarden。
+使用 `Bitwarden.sh` 部署 Vaultwarden，通过宿主机 Caddy 提供 HTTPS，并配置每日 rclone 备份；以后再次运行同一条命令，即可升级 Vaultwarden。固定格式的部署要点见 DEPLOY.md。
 
 > Vaultwarden 是兼容 Bitwarden 客户端的第三方自托管服务端，并非 Bitwarden 官方服务端。
 
@@ -12,7 +12,7 @@
 - 一个已解析到服务器的域名；如果配置了 AAAA 记录，也要确认 IPv6 可达。
 - 防火墙 / 安全组放行 TCP **80、443**；UDP 443 可选，用于 HTTP/3。
 - 能访问 Docker 官方软件源、镜像仓库及证书签发服务；本机已安装 `curl`。
-- 首次安装时，安装目录、`vaultwarden` / `vaultwarden-caddy` 容器名及 TCP 80、443 端口未被占用。
+- 宿主机已按 zzvw/ops 的 `host/bootstrap.sh` 安装并启动 Caddy，80/443 只归宿主机 Caddy，`/etc/caddy/Caddyfile` 只有一行 `import sites/*.caddy`。首次安装时安装目录不存在、没有已有 Vaultwarden 容器、本机 TCP 8100 可用。
 
 ### 一条命令：首次部署，以后升级
 
@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/keepraw/bit/main/Bitwarden.sh -o /r
 首次安装会询问：
 
 1. 域名，例如 `vault.example.com`，不带 `https://` 和路径；
-2. HTTPS 证书通知邮箱。
+2. 邮箱（为兼容原安装参数保存在 `.env`，不更改宿主机 Caddy 的证书设置）。
 
 安装完成后访问 `https://你的域名` 创建账户。**默认开放注册，创建所需账户后请立即关闭注册**，方法见下文。
 
@@ -48,16 +48,18 @@ curl -fsSL https://raw.githubusercontent.com/keepraw/bit/main/Bitwarden.sh -o /r
 | `bash /root/Bitwarden.sh` | 自动判断安装或升级，与 `auto` 相同 |
 | `bash /root/Bitwarden.sh install` | 仅全新安装；目录已存在则退出 |
 | `bash /root/Bitwarden.sh update` | 仅升级；部署不存在则退出，`upgrade` 是别名 |
+| `bash /root/Bitwarden.sh migrate-caddy` | 先做完整备份，再将旧容器入口切换到宿主机 Caddy；普通升级不切换，步骤及回退见 DEPLOY.md |
+| `bash /root/Bitwarden.sh restore-config "$archive"` | 重装后从指定归档恢复到不存在或为空的目录，见下文 |
 | `bash /root/Bitwarden.sh --help` | 显示帮助，不要求 root |
 
 ## 首次安装配置
 
-安装时自动准备 Docker Engine、Compose 插件、rclone，以及以下服务：
+安装脚本准备 Docker Engine、Compose 插件和 rclone。宿主机 Caddy 需事先安装并启动，部署配置如下：
 
 | 项目 | 默认配置 |
 | --- | --- |
-| Vaultwarden | `vaultwarden/server:latest`，容器名 `vaultwarden` |
-| Caddy | `caddy:2`，容器名 `vaultwarden-caddy`，自动申请 HTTPS 证书 |
+| Vaultwarden | `vaultwarden/server:latest`，服务名 `vaultwarden`，只发布 `127.0.0.1:8100:80` |
+| Caddy | 宿主机 systemd 服务；脚本从 `.env` 生成 `/etc/caddy/sites/vaultwarden.caddy` 并校验、重载 |
 | 安装目录 | `/opt/vaultwarden` |
 | 每日备份 | 服务器本地时间 03:30，默认保留 14 天 |
 | rclone 远端路径 | `d:data/bitwarden` |
@@ -75,9 +77,9 @@ bash /root/Bitwarden.sh install
 | 变量 | 默认值 | 作用范围 / 说明 |
 | --- | --- | --- |
 | `DOMAIN` | 交互询问 | 安装：域名，不带协议和路径 |
-| `ACME_EMAIL` | 交互询问 | 安装：HTTPS 证书通知邮箱 |
+| `ACME_EMAIL` | 交互询问 | 安装：兼容旧配置的邮箱，不配置宿主机 Caddy |
 | `SIGNUPS_ALLOWED` | `true` | 安装：是否允许新用户注册，取值 `true` / `false` |
-| `INSTALL_DIR` | `/opt/vaultwarden` | 安装和升级：部署目录，必须使用绝对路径 |
+| `INSTALL_DIR` | `/opt/vaultwarden` | 安装、升级、切换和恢复：部署目录，必须使用绝对路径 |
 
 **自定义目录时，每次升级也必须传入相同的 `INSTALL_DIR`**，建议同时指定 `update`，防止在默认目录误建新部署：
 
@@ -96,12 +98,12 @@ curl -fsSL https://raw.githubusercontent.com/keepraw/bit/main/Bitwarden.sh -o /r
 2. 获取与每日备份共用的锁；有其他备份或升级运行时直接退出，稍后重试即可。
 3. **仅拉取 `vaultwarden` 服务的镜像**，此时原服务继续运行。
 4. 镜像 ID 没有变化时直接结束，不停服、不重建，也不生成重复备份。
-5. 有新镜像时，短暂停止 Vaultwarden，备份 `.env`、`Caddyfile`、`compose.yaml` 和整个 `data/`。
+5. 有新镜像时，短暂停止 Vaultwarden，备份 `.env`、`compose.yaml` 和整个 `data/`；未切换的旧布局还会备份 `Caddyfile`。
 6. 只重建 Vaultwarden，不重建 Caddy；等待最多 **180 秒**，由 Compose 根据镜像的健康检查判断就绪（未定义健康检查时只检查运行状态）。
 
 升级会保留现有配置、注册开关、密码库、附件、Caddy 证书和备份任务；不会重新询问域名 / 邮箱、重写部署文件、安装系统软件包、更新 Caddy、清理旧镜像或删除已有备份。升级显式读取安装目录的 `.env`，忽略本次命令中的安装参数 `DOMAIN`、`ACME_EMAIL`、`SIGNUPS_ALLOWED`，避免意外覆盖已保存的设置。升级沿用现有 `compose.yaml` 的镜像地址；如果自行固定了版本标签或 digest，就不会自动跳到 `latest`。
 
-本功能面向**本项目脚本创建的本地 SQLite 部署**：需要 `.env`、`compose.yaml`、`Caddyfile` 和 `data/`，其中配置文件及 `data/` 不应为符号链接，运行中的 `/data` 必须绑定到该目录。外部 PostgreSQL / MySQL、外置数据 / 附件、其他部署结构或历史迁移，应先制定独立备份与升级方案。已有服务未运行时也会拒绝升级，请先排除原故障。
+本功能面向**本项目脚本创建的本地 SQLite 部署**：需要 `.env`、`compose.yaml` 和 `data/`（未切换的旧布局还需要本地 `Caddyfile`，不需要宿主机站点），其中配置文件及 `data/` 不应为符号链接，运行中的 `/data` 必须绑定到该目录。外部 PostgreSQL / MySQL、外置数据 / 附件、其他部署结构或历史迁移，应先制定独立备份与升级方案。已有服务未运行时也会拒绝升级，请先排除原故障。
 
 升级要求 Compose v2 支持 `up --wait-timeout`；旧版插件会在停服前提示退出。使用 Docker 官方 apt 源的环境可手工运行 `apt-get update && apt-get install -y docker-compose-plugin` 更新插件。
 
@@ -140,7 +142,7 @@ df -h .
 
 1. 选定本次升级生成的 `.tar.gz` 和配套 `.image`，先用 `tar -tzf /完整路径/备份.tar.gz` 检查归档，并用 `cat /完整路径/备份.tar.gz.image` 获取旧镜像引用。确认旧镜像仍在本机；若记录的是仓库 digest，也可先按该引用拉取。
 2. 暂停备份定时器，确认正在运行的备份或升级已结束，再停止 Vaultwarden；不要让备份、升级与恢复同时操作数据。
-3. 将当前数据和配置另存保留。从归档恢复**整套** `data/`、`.env`、`compose.yaml`、`Caddyfile`，不要把新旧数据库目录合并，也不要直接覆盖仍在运行的数据库。
+3. 将当前数据和配置另存保留。从归档恢复**整套** `data/`、`.env`、`compose.yaml`（在未切换的旧机器回退镜像时还原配套的 `Caddyfile`），不要把新旧数据库目录合并，也不要直接覆盖仍在运行的数据库。
 4. 将恢复后的 `compose.yaml` 中 **`vaultwarden` 服务的 `image`** 改为 `.image` 记录的旧镜像引用，不能继续使用已指向新版的 `latest`。
 5. 运行 `docker compose up -d --no-deps --wait --wait-timeout 180 vaultwarden`。确认登录、同步和附件均正常后，按原来的启用状态恢复备份定时器。
 
@@ -158,56 +160,82 @@ df -h .
 
 ### 恢复步骤
 
-以下以默认目录 `/opt/vaultwarden` 为例；使用自定义目录时，请将命令中的路径替换为原来的 `INSTALL_DIR`。
+以下以默认目录 `/opt/vaultwarden` 为例；自定义目录仍要指定原来的 `INSTALL_DIR`。**优先使用 `restore-config`，不要先手工解包。** 它只接受目标目录不存在或为空的情况；只要发现已有 Vaultwarden 容器（包括停止的），就会提示用 `update` 或 `migrate-caddy`，不会解包。
 
-1. **先安装 Docker Engine 和 Docker Compose v2 插件，并启动 Docker。** Debian / Ubuntu 可按 [Docker 官方安装说明](https://docs.docker.com/engine/install/) 操作。确认以下命令正常：
+1. 以 root 按 [Docker 官方安装说明](https://docs.docker.com/engine/install/) 准备 Docker Engine 和 Compose v2，按 zzvw/ops 的 `host/bootstrap.sh` 准备宿主机 Caddy。安装 rclone；需要从远端取回备份时，先恢复 root 的 rclone 配置或运行 `rclone config` 配置 `d:`。
 
    ```bash
+   apt-get update && apt-get install -y rclone
    systemctl enable --now docker
    docker info
    docker compose version
+   systemctl is-active caddy
    ```
 
-2. **恢复完整的部署配置和数据目录。** 如果使用本项目生成的每日备份或升级前快照，先检查归档，再解压到原安装目录：
+2. 下载脚本，选择可信的每日完整备份或升级前快照，先检查归档，再运行恢复命令：
 
    ```bash
-   tar -tzf /path/to/vaultwarden-backup.tar.gz
-   install -d -m 0750 /opt/vaultwarden
-   tar -xzf /path/to/vaultwarden-backup.tar.gz -C /opt/vaultwarden
+   curl -fsSL https://raw.githubusercontent.com/keepraw/bit/main/Bitwarden.sh -o /root/Bitwarden.sh
+   read -r -e -p '可信归档的绝对路径：' archive
+   tar -tzf "$archive" && bash /root/Bitwarden.sh restore-config "$archive"
    ```
 
-   确认以下内容均已恢复：`.env`、`compose.yaml`、`Caddyfile` 和整个 `data/` 目录。**必须恢复整个 `data/`，包括 SQLite 的 `db.sqlite3-wal`、`db.sqlite3-shm`（如果存在）、附件、Send 文件和 RSA 密钥；不要只挑出 `db.sqlite3` 单独复制。** 首次启动前建议再对恢复后的 `data/` 做一份本地副本：
+   脚本只解出 `.env`、`compose.yaml` 和**整个** `data/`：SQLite 的 `db.sqlite3-wal`、`db.sqlite3-shm`（如果存在）、附件、Send 文件和 RSA 密钥都要一起恢复，不要单拷 `db.sqlite3`。首次启动前另存 `/opt/vaultwarden/backups/vaultwarden-before-first-start-*.tar.gz`。旧归档的 `Caddyfile` 不解出、不启用；旧 Compose 先转换为单服务，新 Compose 原样使用。两者都从恢复的 `.env` 的 `DOMAIN` 生成宿主机站点，然后拉取配置声明的镜像并创建容器。
 
-   ```bash
-   umask 077
-   tar -czf "/root/vaultwarden-before-first-start-$(date +%Y%m%d-%H%M%S).tar.gz" -C /opt/vaultwarden data
-   ```
-
-3. **重新拉取镜像并创建容器。** 这是重装系统后必须执行的一步：
+3. 脚本校验并重载宿主机 Caddy，按首次安装方式重新安装备份脚本、默认配置、systemd 服务和定时器，再检查 HTTPS `/alive`（最多 180 秒）。没有 `d:` 时，备份任务装好但定时器不启用，按“配置 rclone 并启用定时器”补齐。失败时保留已解出的数据和已完成的启动前副本；先看报出的阶段，不要清空目录重试。
 
    ```bash
    cd /opt/vaultwarden
-   docker compose config --quiet
-   docker compose pull
-   docker compose up -d
    docker compose ps -a
+   docker compose logs --tail=100 vaultwarden
    ```
 
-   `docker compose pull` 会重新下载配置中声明的镜像；`docker compose up -d` 会根据恢复的 `compose.yaml` 创建并启动 `vaultwarden` 和 `caddy` 容器，数据仍挂载到恢复的 `./data`。确认两个服务都已启动后，再访问网站检查登录、密码库和附件。
+4. 确认能登录，密码库、同步和附件均正常，之后再运行 `bash /root/Bitwarden.sh update`。如果已经拉取最新镜像，它可能提示无需升级。
 
-4. **之后再使用本项目升级脚本。**
+**手工备用（从空目标开始，与上面的恢复命令二选一）：** 用同一脚本的函数生成站点和备份任务；不要启动归档里的旧 Caddy 服务。
 
-   ```bash
-   bash /root/Bitwarden.sh update
-   ```
-
-   如果第 3 步已经拉取并启动了当前配置所指向的最新镜像，这次 `update` 可能提示已经是最新版本并正常结束；后续版本升级再使用该命令即可。
+```bash
+read -r -e -p '可信归档的绝对路径：' archive
+bash -s -- "$archive" <<'RESTORE'
+set -euo pipefail
+source /root/Bitwarden.sh
+dir=/opt/vaultwarden
+archive=$1
+umask 077
+check_archive "$archive"
+acquire_update_lock
+require_no_vaultwarden
+[[ ! -L "$dir" && ( ! -e "$dir" || ( -d "$dir" && -z "$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit)" ) ) ]] || fail "目标目录必须不存在或为空"
+require_host_caddy
+install -d -m 0750 "$dir"
+tar --keep-old-files -xzf "$archive" -C "$dir" -- .env compose.yaml data
+install -d -m 0750 "$dir/backups"
+copy="$dir/backups/vaultwarden-before-first-start-$(date +%Y%m%d-%H%M%S)-$$.tar.gz"
+tar -C "$dir" -czf "$copy.partial" data
+mv -- "$copy.partial" "$copy"
+domain=$(saved_domain "$dir")
+services=$(compose "$dir" config --services)
+case "$services" in
+  vaultwarden) ;;
+  $'vaultwarden\ncaddy'|$'caddy\nvaultwarden') convert_legacy_compose "$dir" ;;
+  *) fail "无法识别归档中的服务" ;;
+esac
+write_site "$domain"
+compose "$dir" config --quiet
+compose "$dir" pull vaultwarden
+compose "$dir" up -d --no-deps --wait --wait-timeout 180 vaultwarden
+compose "$dir" ps -a
+reload_caddy
+write_backup_files "$dir"
+wait_alive "$domain"
+RESTORE
+```
 
 ### 恢复时的注意事项
 
 - 每日备份和升级前快照都不是整机镜像：它们不会恢复 Docker、容器、镜像、rclone 配置或 Docker 的其他系统状态。
-- 本项目的归档不包含 `caddy-data/` 和 `caddy-config/`。如果没有单独备份并恢复这两个目录，Caddy 会在域名解析正确且 80/443 端口可达时重新申请 HTTPS 证书。
-- `docker compose ps -a` 为空时，说明容器尚未创建；先执行第 3 步，**不要反复运行 `Bitwarden.sh update`**。
+- 归档不包含宿主机 Caddy 的证书，也不包含旧 `caddy-data/`、`caddy-config/`。DNS 及公网 80/443 可达后，由宿主机 Caddy 签发证书。
+- `docker compose ps -a` 为空时，说明容器尚未创建；检查恢复在哪个阶段停止，按上面的恢复步骤创建容器，**不要反复运行 `Bitwarden.sh update`**。
 - 恢复后首次启动会使用 `compose.yaml` 当前声明的镜像标签（默认 `latest`）。新版本可能迁移数据库，因此首次启动前务必保留恢复数据的独立副本。
 - 不要运行 `docker compose down -v`，也不要删除或清空 `data/` 来解决容器识别错误。
 
@@ -276,10 +304,10 @@ cd /opt/vaultwarden
 docker compose ps -a                      # 服务状态
 docker compose logs -f --tail=100          # 实时日志，Ctrl+C 退出
 docker compose restart vaultwarden        # 重启后端，不更新镜像
-docker compose logs --tail=100 caddy       # HTTPS / 反向代理排查
+journalctl -u caddy -n 100 --no-pager      # 宿主机 HTTPS / 反向代理排查
 ```
 
-如需单独更新 Caddy，应另外安排维护窗口，手工运行 `docker compose pull caddy` 和 `docker compose up -d --no-deps caddy`。Vaultwarden 的一键升级不会替你更新 Caddy；也不会自动执行 `docker image prune`，以免影响回退。
+宿主机 Caddy 由 apt 和 systemd 单独维护。Vaultwarden 的一键升级不会替你更新 Caddy；也不会自动执行 `docker image prune`，以免影响回退。
 
 ## 目录结构与安全
 
@@ -287,12 +315,11 @@ docker compose logs --tail=100 caddy       # HTTPS / 反向代理排查
 /opt/vaultwarden/
 ├── .env                 # 域名、邮箱、注册开关
 ├── compose.yaml         # 服务、镜像和挂载定义
-├── Caddyfile            # 自动 HTTPS 和反向代理
 ├── data/                # 密码库、附件、密钥及管理配置
-├── backups/             # 每日备份、升级前快照及旧镜像引用
-├── caddy-data/          # HTTPS 证书等数据
-└── caddy-config/
+└── backups/             # 每日备份、升级前快照、旧镜像引用及恢复前副本
 ```
+
+站点只在 `/etc/caddy/sites/vaultwarden.caddy`。切换成功后删除本地旧 `Caddyfile`；旧 `caddy-data/` 和 `caddy-config/` 不自动清理。
 
 不要把 `.env`、数据库、附件、私钥、rclone 配置或备份提交到公开仓库。旧环境清理、跨目录迁移、外部数据库备份不在脚本职责内；不要删除已有目录来绕过检查。
 
