@@ -1,4 +1,4 @@
-<!-- ops:common:start 这一段从 zzvw/ops 的 AGENTS-common.md 原样复制，不要在项目里改 -->
+<!-- ops:common:start 这一段从 keepraw/ops 的 AGENTS-common.md 原样复制，不要在项目里改 -->
 ## 通用规则
 
 ### 改动范围
@@ -22,13 +22,13 @@
 
 ### 部署
 
-- 部署遵守 zzvw/ops 的 `DEPLOY-STANDARD.md`，要点：
+- 部署遵守 keepraw/ops 的 `DEPLOY-STANDARD.md`，要点：
   - 80/443 只归宿主机 Caddy，项目不带反向代理、证书、CA。
-  - 容器端口只绑 `127.0.0.1`，端口号用 `DEPLOY.md` 里登记的那个，不许换。
+  - 容器端口只绑 `127.0.0.1`，端口号用 `DEPLOY.md` 里登记的那个，不许换。新项目从 keepraw/ops 的 `registry.md` 领下一段空闲端口，并在报告里写明领了哪一段。
   - 目录 `/opt/<项目名>`；`compose.yaml` 写 `name:`，不写 `container_name`，不建自定义网络。
   - 站点配置只有一个来源：仓库里的 `deploy/site.caddy`，或者由安装脚本生成，二选一。服务器上只有 `/etc/caddy/sites/<项目名>.caddy` 一份，不留副本。
 - 不许自行设计新的部署架构。现有方式解决不了时，停下来问用户。
-- 改了部署（端口、域名、数据位置、备份方式）就在同一次任务里更新 `DEPLOY.md`，并告诉用户需要更新 zzvw/ops 的 `inventory.md`。
+- 改了部署（端口、域名、数据位置、备份方式）就在同一次任务里更新 `DEPLOY.md`，端口变了时，告诉用户需要更新 keepraw/ops 的 `registry.md`。
 
 ### 文档
 
@@ -66,5 +66,5 @@ Bash、Docker Engine、Docker Compose v2、Vaultwarden（本地 SQLite）、宿�
 
 ### 本项目的特殊约定
 - 站点文件由 `Bitwarden.sh` 按 `.env` 里的 `DOMAIN` 生成：域名在安装时填写，安装入口只下载一个脚本。宿主机只保留 `/etc/caddy/sites/vaultwarden.caddy`。
-- README 章节顺序的通用规则只约束新项目；本项目不重排已有 README，只更新受部署行为变化影响的说明。
+- README 和 DEPLOY.md 面向非工程师，保持简短：README 不超过 100 行，DEPLOY.md 不超过 130 行；同一件事只写在一处；不写脚本内部实现。
 - Vaultwarden 使用 `latest`；升级比较实际镜像 ID，记录旧镜像 digest（无 digest 时记录 ID）。

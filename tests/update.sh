@@ -77,27 +77,14 @@ if [[ "${1:-}" == --worker ]]; then
   caddy() {
     event "caddy $*"
     [[ "$*" == "validate --adapter caddyfile --config $CADDY_MAIN" ]] || return 99
-    if [[ "$scenario" == migrate-invalid-site ]] && grep -Fq 127.0.0.1 "$CADDY_SITE"; then return 31; fi
   }
   systemctl() {
     event "systemctl $*"
     case "$*" in
       'cat caddy.service') [[ "$scenario" != *missing-caddy ]] ;;
       'is-active --quiet caddy') [[ -f "$case_dir/host/active" ]] ;;
-      'start caddy')
-        [[ ! -f "$case_dir/old-caddy-running" && "$scenario" != migrate-host-start-fails ]] || return 32
-        touch "$case_dir/host/active" ;;
-      'stop caddy') rm -f -- "$case_dir/host/active" ;;
       'reload caddy')
-        [[ -f "$case_dir/host/active" ]] || return 33
-        if [[ "$scenario" == migrate-reload-fails ]] && grep -Fq 127.0.0.1 "$CADDY_SITE"; then return 33; fi ;;
-      'start vaultwarden-backup.service')
-        if [[ "$scenario" != migrate-no-fresh ]]; then
-          local -a members=(.env compose.yaml data)
-          if [[ "$scenario" != migrate-bad-backup ]]; then members+=(Caddyfile); fi
-          command tar -C "$INSTALL_DIR" -czf "$INSTALL_DIR/backups/vaultwarden-full-this-run.tar.gz" "${members[@]}"
-        fi
-        [[ "$scenario" != migrate-upload-fails ]] ;;
+        [[ -f "$case_dir/host/active" ]] || return 33 ;;
       daemon-reload) event install-backup; [[ "$scenario" != restore-timer-fails ]] ;;
       'enable --now vaultwarden-backup.timer'|'disable --now vaultwarden-backup.timer') ;;
       *) return 99 ;;
@@ -114,19 +101,10 @@ if [[ "${1:-}" == --worker ]]; then
   curl() {
     event "curl $*"
     [[ "${@: -1}" == 'https://vault.example.com/alive' ]] || return 99
-    if [[ "$scenario" == migrate-retry && ! -f "$case_dir/retried" ]]; then
-      touch "$case_dir/retried"; return 7
-    fi
-    if [[ "$scenario" == *timeout || "$scenario" == migrate-rollback-fails ]]; then
-      if [[ ! -f "$case_dir/old-caddy-running" ]]; then printf 503; return; fi
-    fi
+    if [[ "$scenario" == *timeout ]]; then printf 503; return; fi
     printf 200
   }
   sleep() { event "sleep $1"; SECONDS=$((SECONDS + $1)); }
-  chmod() {
-    if [[ "$scenario" == migrate-write-fails && "$2" == "$BACKUP_PROGRAM" ]]; then return 34; fi
-    command chmod "$@"
-  }
   install() {
     [[ "$1" == -d && "$2" == -m ]] || return 99
     shift 3
@@ -178,7 +156,7 @@ if [[ "${1:-}" == --worker ]]; then
           else
             printf 'vaultwarden/server@sha256:old\n'
           fi
-        elif [[ "$scenario" == up-to-date || ( "$scenario" == migrate-* && "$scenario" != migrate-image-changed ) ]]; then
+        elif [[ "$scenario" == up-to-date ]]; then
           printf 'sha256:old\n'
         else
           printf 'sha256:new\n'
@@ -212,40 +190,20 @@ if [[ "${1:-}" == --worker ]]; then
             esac
             ;;
           ps)
-            if [[ -f "$case_dir/new-backend" && "$layout" == new ]]; then printf 'new-id\n'
-            elif [[ "$scenario" != no-container ]]; then printf 'container-id\n'; fi
+            if [[ "$scenario" != no-container ]]; then printf 'container-id\n'; fi
             ;;
           pull) [[ "$scenario" != pull-fails && "$scenario" != restore-pull-fails ]] || return 20 ;;
-          rm) [[ "$layout" == new && "$*" == 'rm --stop --force vaultwarden' ]] || return 99
-            rm -f -- "$case_dir/new-backend" ;;
           stop)
-            if [[ "$2" == caddy ]]; then
-              [[ "$layout" == old ]] || return 99
-              rm -f -- "$case_dir/old-caddy-running"
-              [[ "$scenario" != migrate-stop-fails ]] || return 21
-            fi
             : > "$case_dir/stopped"
-            if [[ "$2" == vaultwarden ]]; then touch "$case_dir/was-stopped"; fi
             [[ "$scenario" != stop-fails ]] || return 21
             ;;
           start)
-            if [[ "$2" == caddy ]]; then
-              [[ "$layout" == old && "$scenario" != migrate-rollback-fails ]] || return 24
-              touch "$case_dir/old-caddy-running"
-            fi
             [[ "$scenario" != restart-fails ]] || return 24
             rm -f -- "$case_dir/stopped"
             ;;
           up)
             rm -f -- "$case_dir/stopped"
-            if [[ "$scenario" == migrate-* ]]; then
-              if [[ "$layout" == new ]]; then
-                [[ -f "$case_dir/was-stopped" && ! -f "$case_dir/old-caddy-running" ]] || return 99
-                touch "$case_dir/new-backend"
-                if [[ "$scenario" == migrate-interrupted ]]; then kill -TERM "$$"; fi
-                [[ "$scenario" != migrate-up-fails ]] || return 23
-              fi
-            elif [[ "$scenario" == restore-* ]]; then
+            if [[ "$scenario" == restore-* ]]; then
               [[ "$layout" == new ]] || return 99
               [[ "$scenario" != restore-up-fails ]] || return 23
             elif [[ " $* " == *' --no-deps '* ]]; then
@@ -302,23 +260,6 @@ if [[ "${1:-}" == --worker ]]; then
         main update
       fi
       exit 0 ;;
-    migrate-*)
-      legacy_files "$INSTALL_DIR"
-      printf 'original-data\n' > "$INSTALL_DIR/data/db.sqlite3"
-      mkdir -p "$INSTALL_DIR"/{backups,caddy-data,caddy-config} "$case_dir/original"
-      touch "$INSTALL_DIR/caddy-data/keep" "$INSTALL_DIR/caddy-config/keep" "$case_dir/old-caddy-running"
-      cp -- "$INSTALL_DIR"/{compose.yaml,Caddyfile,.env} "$case_dir/original/"
-      printf 'original backup program\n' > "$BACKUP_PROGRAM"
-      printf 'INSTALL_DIR=%q\nBACKUP_DIR=%q\nRCLONE_REMOTE=%q\nRETENTION_DAYS=21\n' \
-        "$INSTALL_DIR" "$INSTALL_DIR/backups" 'd:my backups/vaultwarden' > "$BACKUP_DEFAULT"
-      cp -- "$BACKUP_DEFAULT" "$case_dir/original/backup.default"
-      command tar -C "$INSTALL_DIR" -czf "$INSTALL_DIR/backups/vaultwarden-full-previous.tar.gz" .env Caddyfile compose.yaml data
-      if [[ "$scenario" == migrate-reload-fails || "$scenario" == migrate-active ]]; then
-        printf '# original host site\n' > "$CADDY_SITE"
-      else rm -- "$case_dir/host/active"; fi
-      export DOMAIN=wrong.example.org
-      main migrate-caddy
-      exit 0 ;;
     restore-*)
       src="$case_dir/archive source"
       archive="$case_dir/trusted backup.tar.gz"
@@ -349,9 +290,18 @@ if [[ "${1:-}" == --worker ]]; then
 
   if [[ "$scenario" != auto-install && "$scenario" != missing-install ]]; then
     mkdir -p "$INSTALL_DIR/data" "$case_dir/original"
-    legacy_files "$INSTALL_DIR"
+    if [[ "$scenario" == update-rejects-legacy ]]; then
+      legacy_files "$INSTALL_DIR"
+    else
+      write_compose_files "$INSTALL_DIR" vault.example.com admin@example.com false
+    fi
     printf 'original-data\n' > "$INSTALL_DIR/data/db.sqlite3"
-    cp -- "$INSTALL_DIR/.env" "$INSTALL_DIR/compose.yaml" "$INSTALL_DIR/Caddyfile" "$case_dir/original/"
+    cp -- "$INSTALL_DIR/.env" "$INSTALL_DIR/compose.yaml" "$case_dir/original/"
+    if [[ "$scenario" == invalid-directory ]]; then rm -- "$INSTALL_DIR/compose.yaml"; fi
+    if [[ "$scenario" == invalid-directory || "$scenario" == update-rejects-legacy ]]; then
+      command tar --sort=name -C "$INSTALL_DIR" -cf "$case_dir/before-update.tar" .
+      trap 'command tar --sort=name -C "$INSTALL_DIR" -cf "$case_dir/after-update.tar" .' EXIT
+    fi
   fi
   # Update must not prompt for, validate, or rewrite installation settings.
   export DOMAIN=invalid-domain ACME_EMAIL=invalid-email SIGNUPS_ALLOWED=invalid
@@ -362,7 +312,6 @@ if [[ "${1:-}" == --worker ]]; then
       ;;
     auto-update) main ;;
     install-existing) main install ;;
-    invalid-directory) rm -- "$INSTALL_DIR/Caddyfile"; main ;;
     help) main --help ;;
     invalid-command) main typo ;;
     upgrade-alias) main upgrade ;;
@@ -382,14 +331,14 @@ absent() {
 }
 same_config() {
   local file
-  for file in .env compose.yaml Caddyfile; do
+  for file in .env compose.yaml; do
     cmp -- "$case_dir/original/$file" "$case_dir/install/$file" || die "Configuration changed: $scenario/$file"
   done
 }
 
 for scenario in update auto-update upgrade-alias spaces fallback-image up-to-date pull-fails backup-fails \
   backup-interrupted restart-fails stop-fails unhealthy lock-busy invalid-directory wrong-mount stopped \
-  external-database old-compose invalid-config no-container missing-install \
+  external-database old-compose invalid-config no-container missing-install update-rejects-legacy \
   auto-install install-existing help invalid-command; do
   case_dir="$test_root/$scenario"
   if [[ "$scenario" == spaces ]]; then case_dir="$case_dir with spaces"; fi
@@ -433,7 +382,7 @@ for scenario in update auto-update upgrade-alias spaces fallback-image up-to-dat
       tar -xOzf "${archives[0]}" data/db.sqlite3 > "$case_dir/saved-data"
       contains "$case_dir/saved-data" original-data
       contains "$case_dir/install/data/db.sqlite3" migrated-data
-      for file in .env compose.yaml Caddyfile; do
+      for file in .env compose.yaml; do
         tar -xOzf "${archives[0]}" "$file" > "$case_dir/saved-config"
         cmp -- "$case_dir/original/$file" "$case_dir/saved-config" || die "Bad backup: $file"
       done
@@ -476,6 +425,19 @@ for scenario in update auto-update upgrade-alias spaces fallback-image up-to-dat
       ;;
   esac
 
+  if [[ "$scenario" == invalid-directory || "$scenario" == update-rejects-legacy ]]; then
+    if [[ "$scenario" == invalid-directory ]]; then
+      contains "$case_dir/output" "/compose.yaml. Refusing to update an unrecognized deployment."
+    else
+      contains "$case_dir/output" "This is a legacy layout. This version no longer supports it. Use 'migrate-caddy' from this repository's history."
+    fi
+    cmp -- "$case_dir/before-update.tar" "$case_dir/after-update.tar" || die "$scenario changed the deployment directory"
+    absent "$events" lock
+    if grep '^docker ' "$events" | grep -Ev '^docker (info|compose version|compose up --help|compose .* config --(services|quiet))$'; then
+      die "$scenario ran an unexpected Docker command"
+    fi
+  fi
+
   if [[ "$scenario" != auto-install ]]; then
     absent "$events" install-packages
     absent "$events" install-docker
@@ -501,9 +463,6 @@ ordered_events() {
 }
 
 for scenario in host-daily host-update host-missing-caddy host-port-busy \
-  migrate-success migrate-active migrate-retry migrate-no-fresh migrate-bad-backup migrate-upload-fails migrate-missing-caddy \
-  migrate-image-changed migrate-write-fails migrate-stop-fails migrate-up-fails migrate-host-start-fails \
-  migrate-invalid-site migrate-reload-fails migrate-interrupted migrate-timeout migrate-rollback-fails \
   restore-old restore-empty restore-no-remote restore-not-empty restore-stopped-container restore-standalone-container restore-retagged-container \
   restore-incomplete restore-no-db restore-corrupt restore-extract-fails restore-copy-fails restore-pull-fails restore-up-fails restore-timer-fails restore-timeout; do
   case_dir="$test_root/$scenario"
@@ -513,14 +472,8 @@ for scenario in host-daily host-update host-missing-caddy host-port-busy \
   dir="$case_dir/install"; host="$case_dir/host"; events="$case_dir/events"
   site="$host/sites/vaultwarden.caddy"
   case "$scenario" in
-    host-daily|host-update|migrate-success|migrate-active|migrate-retry|restore-old|restore-empty|restore-no-remote) expected=0 ;;
-    migrate-write-fails) expected=34 ;;
-    migrate-stop-fails) expected=21 ;;
-    migrate-up-fails|restore-up-fails) expected=23 ;;
-    migrate-interrupted) expected=143 ;;
-    migrate-invalid-site) expected=31 ;;
-    migrate-host-start-fails) expected=32 ;;
-    migrate-reload-fails) expected=33 ;;
+    host-daily|host-update|restore-old|restore-empty|restore-no-remote) expected=0 ;;
+    restore-up-fails) expected=23 ;;
     restore-extract-fails|restore-copy-fails) expected=22 ;;
     restore-pull-fails) expected=20 ;;
     *) expected=1 ;;
@@ -538,12 +491,10 @@ for scenario in host-daily host-update host-missing-caddy host-port-busy \
     fi
     [[ -f "$host/backup.sh" ]] || die "Missing generated backup job"
     absent "$host/backup.sh" Caddyfile
-    if [[ "$scenario" != migrate-* ]]; then
-      [[ ! -e "$dir/caddy-data" && ! -e "$dir/caddy-config" ]] || die "Created legacy certificate directories"
-      contains "$host/backup.default" 'RCLONE_REMOTE=d:data/bitwarden'
-      contains "$host/units/vaultwarden-backup.service" 'ExecStart=/usr/local/sbin/vaultwarden-backup.sh'
-      contains "$host/units/vaultwarden-backup.timer" 'OnCalendar=*-*-* 03:30:00'
-    fi
+    [[ ! -e "$dir/caddy-data" && ! -e "$dir/caddy-config" ]] || die "Created legacy certificate directories"
+    contains "$host/backup.default" 'RCLONE_REMOTE=d:data/bitwarden'
+    contains "$host/units/vaultwarden-backup.service" 'ExecStart=/usr/local/sbin/vaultwarden-backup.sh'
+    contains "$host/units/vaultwarden-backup.timer" 'OnCalendar=*-*-* 03:30:00'
   fi
 
   case "$scenario" in
@@ -565,50 +516,6 @@ for scenario in host-daily host-update host-missing-caddy host-port-busy \
     host-missing-caddy|host-port-busy)
       [[ ! -e "$dir" && ! -e "$site" ]] || die "$scenario created deployment files"
       if [[ "$scenario" == host-missing-caddy ]]; then contains "$case_dir/output" 'host/bootstrap.sh'; fi ;;
-    migrate-*)
-      cmp -- "$case_dir/original/.env" "$dir/.env" || die "Migration rewrote .env"
-      contains "$dir/data/db.sqlite3" original-data
-      [[ -f "$dir/caddy-data/keep" && -f "$dir/caddy-config/keep" ]] || die "Removed old certificate directories"
-      absent "$events" 'compose pull'; absent "$events" 'systemctl daemon-reload'
-      [[ ! -f "$host/units/vaultwarden-backup.timer" ]] || die "Migration reinstalled timer"
-      cmp -- "$case_dir/original/backup.default" "$host/backup.default" || die "Migration rewrote backup defaults"
-      if [[ "$status" == 0 ]]; then
-        tar -xOzf "$dir/backups/vaultwarden-full-this-run.tar.gz" Caddyfile | cmp -- "$case_dir/original/Caddyfile" - || die "Pre-switch backup missing old Caddyfile"
-        [[ -f "$host/active" && ! -e "$case_dir/old-caddy-running" ]] || die "Wrong active proxy after switch"
-        ordered_events 'systemctl start vaultwarden-backup.service' 'systemctl cat caddy.service' \
-          'layout:old stop caddy' 'layout:old stop vaultwarden' 'layout:new up -d --no-deps --pull never' \
-          'caddy validate --adapter caddyfile --config' 'systemctl reload caddy' 'curl '
-        if [[ "$scenario" == migrate-retry ]]; then contains "$events" 'sleep 5'; contains "$case_dir/output" '/180s'; fi
-        if [[ "$scenario" == migrate-active ]]; then absent "$events" 'systemctl start caddy'; fi
-      else
-        same_config
-        contains "$host/backup.sh" 'original backup program'
-        if [[ "$scenario" == migrate-reload-fails ]]; then
-          [[ -f "$host/active" && "$(cat "$site")" == '# original host site' ]] || die "Lost previous active Caddy site"
-          absent "$events" 'systemctl stop caddy'
-        else
-          [[ ! -e "$site" && ! -e "$host/active" ]] || die "Did not restore previous host Caddy state"
-        fi
-        if [[ "$scenario" == migrate-rollback-fails ]]; then
-          contains "$case_dir/output" 'Rollback could not be verified'
-          saved=("$dir"/backups/.vaultwarden-switch.*/backup.sh)
-          [[ ${#saved[@]} == 1 ]] || die "Lost the rollback files"
-        else
-          [[ -f "$case_dir/old-caddy-running" && ! -e "$case_dir/new-backend" ]] || die "Did not restore old services"
-        fi
-        case "$scenario" in
-          migrate-no-fresh|migrate-bad-backup|migrate-upload-fails) absent "$events" 'systemctl cat caddy.service'; absent "$events" 'compose stop';;
-          migrate-missing-caddy) contains "$case_dir/output" 'host/bootstrap.sh'; absent "$events" 'compose stop';;
-          migrate-image-changed|migrate-write-fails) absent "$events" 'compose stop';;
-          migrate-timeout)
-            contains "$case_dir/output" 'within 180 seconds'
-            awk '/^sleep / { n++; s+=$2; if ($2<1 || $2>5) bad=1 }
-                 END { exit !(n>1 && s<=180 && !bad) }' "$events" || die "Invalid HTTPS retry budget"
-            absent "$events" '--insecure'
-            ordered_events 'systemctl reload caddy' 'sleep 5' 'layout:new rm --stop --force vaultwarden' \
-              'systemctl stop caddy' 'layout:old up -d' 'layout:old start caddy' ;;
-        esac
-      fi ;;
     restore-*)
       src="$case_dir/archive source"
       if [[ "$status" != 0 ]]; then contains "$case_dir/output" 'Restore stopped while'; fi
@@ -616,7 +523,7 @@ for scenario in host-daily host-update host-missing-caddy host-port-busy \
         restore-incomplete|restore-corrupt|restore-no-db|restore-stopped-container|restore-standalone-container|restore-retagged-container|restore-not-empty)
           [[ ! -e "$dir/.env" && ! -e "$dir/data" && ! -e "$site" ]] || die "Changed target on preflight failure"
           absent "$events" 'compose up'
-          if [[ "$scenario" == *container ]]; then contains "$case_dir/output" "Use 'update' or 'migrate-caddy'"; fi
+          if [[ "$scenario" == *container ]]; then contains "$case_dir/output" "Use 'update'."; fi
           if [[ "$scenario" == restore-not-empty ]]; then contains "$dir/.keep" keep; fi ;;
         restore-extract-fails|restore-copy-fails)
           cmp -- "$src/data/db.sqlite3" "$dir/data/db.sqlite3" || die "Partial restore removed data"
