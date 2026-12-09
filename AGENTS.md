@@ -28,7 +28,7 @@
   - 目录 `/opt/<项目名>`；`compose.yaml` 写 `name:`，不写 `container_name`，不建自定义网络。
   - 站点配置只有一个来源：仓库里的 `deploy/site.caddy`，或者由安装脚本生成，二选一。服务器上只有 `/etc/caddy/sites/<项目名>.caddy` 一份，不留副本。
 - 不许自行设计新的部署架构。现有方式解决不了时，停下来问用户。
-- 改了部署（端口、域名、数据位置、备份方式）就在同一次任务里更新 `DEPLOY.md`，端口或域名变了时，告诉用户需要更新 keepraw/ops 的 `registry.md`。
+- 改了部署（端口、域名、数据位置、备份方式）就在同一次任务里更新 `DEPLOY.md`，端口变了时，告诉用户需要更新 keepraw/ops 的 `registry.md`。
 
 ### 文档
 
