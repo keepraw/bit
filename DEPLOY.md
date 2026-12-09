@@ -1,7 +1,7 @@
 ## 基本信息
 
 在服务器上用 root（管理员）运行以下命令。
-域名和服务器见 zzvw/ops 的 `inventory.md`。
+域名登记在 keepraw/ops 的 `registry.md`。
 默认目录是 `/opt/vaultwarden`：`data/` 放密码库，`backups/` 放备份。
 Caddy 是服务器上负责 HTTPS 的程序，独占公网 80 和 443 端口。
 密码库只使用本机地址 `127.0.0.1:8100`。
@@ -10,9 +10,9 @@ Caddy 是服务器上负责 HTTPS 的程序，独占公网 80 和 443 端口。
 ## 首次部署
 
 先把域名指到新服务器，放行公网 TCP 80 和 443。
-在 [zzvw/ops](https://github.com/zzvw/ops) 仓库根目录运行下面的命令，装好服务器上的 Caddy：
 ```bash
-bash host/bootstrap.sh
+curl -fsSL https://raw.githubusercontent.com/keepraw/ops/main/host/bootstrap.sh -o /root/bootstrap.sh
+bash /root/bootstrap.sh
 systemctl is-active caddy
 ```
 

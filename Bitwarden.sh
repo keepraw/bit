@@ -459,7 +459,7 @@ EOF_TIMER
 
 require_host_caddy() {
   command -v caddy >/dev/null 2>&1 && systemctl cat caddy.service >/dev/null 2>&1 || \
-    fail "Host Caddy is required. Run zzvw/ops host/bootstrap.sh first."
+    fail "Host Caddy is required. Run keepraw/ops host/bootstrap.sh first."
   [[ -f "$CADDY_MAIN" && "$(cat "$CADDY_MAIN")" == 'import sites/*.caddy' ]] || \
     fail "Expected 'import sites/*.caddy' in $CADDY_MAIN. Check the host bootstrap configuration."
 }
