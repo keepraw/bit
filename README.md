@@ -1,9 +1,4 @@
-# Vaultwarden 密码库
-
-## 这是什么
-
-Vaultwarden 让你把密码库放在自己的服务器上，仍然使用 Bitwarden 客户端。
-这个脚本适用于 Debian 和 Ubuntu。
+快速部署vaultwarden
 
 ## 安装命令
 
@@ -13,8 +8,7 @@ Vaultwarden 让你把密码库放在自己的服务器上，仍然使用 Bitward
 curl -fsSL https://raw.githubusercontent.com/keepraw/bit/main/Bitwarden.sh -o /root/Bitwarden.sh
 ```
 
-下载成功后，只有首次安装才运行下面这条命令。
-按提示输入域名（不带 `https://`）和邮箱。
+下载成功后，只有首次安装才运行下面这条命令。按提示输入域名（不带 `https://`）和邮箱。
 
 ```bash
 bash /root/Bitwarden.sh install
