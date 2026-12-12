@@ -28,7 +28,7 @@ bash /root/Bitwarden.sh install
 
 ## 关闭注册
 
-创建好需要的账户后，立即关闭注册：
+创建好需要的账户后，关闭注册
 
 ```bash
 cd /opt/vaultwarden
@@ -36,19 +36,6 @@ sed -i 's/^SIGNUPS_ALLOWED=true$/SIGNUPS_ALLOWED=false/' .env
 docker compose up -d --no-deps vaultwarden
 ```
 
-成功时，已有账户仍能登录，新用户不能注册。
-如果仍能注册，请检查 Vaultwarden 管理页面里的注册设置。
-
 ## 部署手册
 
 [首次部署、升级与回退、备份、恢复、下线：见 DEPLOY.md](DEPLOY.md)。
-
-## 开发验证
-
-在仓库根目录运行：
-
-```bash
-bash -n Bitwarden.sh
-bash -n tests/update.sh
-bash tests/update.sh
-```
