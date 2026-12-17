@@ -9,6 +9,7 @@ CADDY_MAIN=/etc/caddy/Caddyfile
 CADDY_SITE=/etc/caddy/sites/vaultwarden.caddy
 BACKUP_PROGRAM=/usr/local/sbin/vaultwarden-backup.sh
 BACKUP_DEFAULT=/etc/default/vaultwarden-backup
+BACKUP_CONFIG=/etc/vaultwarden-backup/rclone.conf
 SYSTEMD_DIR=/etc/systemd/system
 readonly RCLONE_REMOTE="d:data/bitwarden"
 readonly BACKUP_RETENTION_DAYS="14"
@@ -38,12 +39,13 @@ trap on_error ERR
 
 usage() {
   cat <<'EOF_USAGE'
-Usage: bash Bitwarden.sh [install|update|auto|--help]
+Usage: bash Bitwarden.sh [install|update|auto|setup-backup|--help]
        bash Bitwarden.sh restore-config /path/to/vaultwarden-backup.tar.gz
 
   auto     Install if INSTALL_DIR does not exist; otherwise update (default).
   install  Create a fresh deployment; refuse to overwrite an existing directory.
   update   Update Vaultwarden only; require an existing deployment. Alias: upgrade.
+  setup-backup  Switch the installed backup job to /etc/vaultwarden-backup/rclone.conf without changing the timer.
   restore-config  Restore an archive to an absent/empty directory on a host without Vaultwarden containers.
 
 INSTALL_DIR defaults to /opt/vaultwarden. Updates do not prompt for a domain or
@@ -318,10 +320,27 @@ EOF_COMPOSE
   chmod 0644 "$install_dir/compose.yaml"
 }
 
+# The installer and the generated backup job use the same credential checks.
+backup_rclone() {
+  env -i PATH="$PATH" HOME=/root rclone --config "$BACKUP_CONFIG" --ask-password=false "$@"
+}
+
+backup_ready() {
+  local dir=${BACKUP_CONFIG%/*}
+  [[ -d "$dir" && ! -L "$dir" && -O "$dir" && $(stat -c %a "$dir") == 700 &&
+     -f "$BACKUP_CONFIG" && ! -L "$BACKUP_CONFIG" && -O "$BACKUP_CONFIG" &&
+     $(stat -c %a:%h "$BACKUP_CONFIG") == 600:1 ]] || return 1
+  backup_rclone listremotes 2>/dev/null | grep -Fx 'd:' >/dev/null
+}
+
 write_backup_script() {
-  cat > "$BACKUP_PROGRAM" <<'EOF_BACKUP'
-#!/usr/bin/env bash
-set -Eeuo pipefail
+  local tmp
+  tmp=$(mktemp "$BACKUP_PROGRAM.XXXXXXXX")
+  {
+    printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' 'umask 077'
+    printf 'readonly BACKUP_CONFIG=%q\n' "$BACKUP_CONFIG"
+    declare -f backup_rclone backup_ready
+    cat <<'EOF_BACKUP'
 
 # shellcheck disable=SC1091
 source /etc/default/vaultwarden-backup
@@ -355,6 +374,11 @@ flock -n 9 || {
   exit 0
 }
 
+if ! backup_ready; then
+  log "ERROR: check the private backup config $BACKUP_CONFIG and remote d: before retrying"
+  exit 1
+fi
+
 stamp=$(date +%Y%m%d-%H%M%S)
 archive="$BACKUP_DIR/vaultwarden-full-$stamp.tar.gz"
 temporary="$archive.partial"
@@ -384,10 +408,10 @@ docker compose --project-directory "$INSTALL_DIR" -f "$INSTALL_DIR/compose.yaml"
 vaultwarden_stopped=false
 
 log "Uploading backup to $RCLONE_REMOTE"
-rclone copyto "$archive" "$RCLONE_REMOTE/$(basename "$archive")" --retries 3
+backup_rclone copyto "$archive" "$RCLONE_REMOTE/$(basename "$archive")" --retries 3
 
 log "Deleting remote backups older than $RETENTION_DAYS days"
-rclone delete "$RCLONE_REMOTE" \
+backup_rclone delete "$RCLONE_REMOTE" \
   --min-age "${RETENTION_DAYS}d" \
   --include 'vaultwarden-full-*.tar.gz'
 
@@ -399,8 +423,27 @@ find "$BACKUP_DIR" -maxdepth 1 -type f \
 
 log "Backup completed: $archive"
 EOF_BACKUP
+  } > "$tmp"
+  bash -n "$tmp"
+  chmod 0750 "$tmp"
+  mv -T -- "$tmp" "$BACKUP_PROGRAM"
+}
 
-  chmod 0750 "$BACKUP_PROGRAM"
+# Explicit opt-in for existing installations. Normal updates leave the job alone.
+setup_backup() {
+  local install_dir=$1
+  acquire_update_lock
+  [[ -f "$install_dir/compose.yaml" && -f "$BACKUP_PROGRAM" && ! -L "$BACKUP_PROGRAM" &&
+     -f "$BACKUP_DEFAULT" && ! -L "$BACKUP_DEFAULT" && -f "$SYSTEMD_DIR/vaultwarden-backup.timer" ]] ||
+    fail "Expected an existing Vaultwarden backup job. Check INSTALL_DIR and the installation."
+  if ! grep -Fxq "INSTALL_DIR=$(printf %q "$install_dir")" "$BACKUP_DEFAULT" ||
+     ! grep -Fxq "RCLONE_REMOTE=$RCLONE_REMOTE" "$BACKUP_DEFAULT"; then
+    fail "Backup settings do not match this deployment. No changes made."
+  fi
+  backup_ready || fail "Configure remote d: in $BACKUP_CONFIG (root, directory 0700, file 0600) first. Old job unchanged."
+  backup_rclone lsd d: >/dev/null 2>&1 || fail "Cannot access the dedicated remote d:. Old job unchanged."
+  write_backup_script
+  log "Backup job now uses $BACKUP_CONFIG. Timer unchanged. Follow DEPLOY.md to verify the upload."
 }
 
 write_backup_files() {
@@ -446,13 +489,13 @@ EOF_TIMER
 
   systemctl daemon-reload
 
-  if rclone listremotes 2>/dev/null | grep -Fxq 'd:'; then
+  if backup_ready; then
     systemctl enable --now vaultwarden-backup.timer
     log "Daily backup timer enabled for ${BACKUP_TIME}; remote: ${RCLONE_REMOTE}"
   else
     systemctl disable --now vaultwarden-backup.timer >/dev/null 2>&1 || true
-    log "WARNING: rclone remote 'd:' is not configured."
-    log "The backup timer was installed but left disabled. Run 'rclone config', then:"
+    log "WARNING: configure remote d: in $BACKUP_CONFIG (root, directory 0700, file 0600)."
+    log "The backup timer was installed but left disabled. See DEPLOY.md, then run:"
     log "systemctl enable --now vaultwarden-backup.timer"
   fi
 }
@@ -673,7 +716,7 @@ main() {
   fi
   case "$action" in
     -h|--help|help) usage; return ;;
-    auto|install|update|restore-config) ;;
+    auto|install|update|setup-backup|restore-config) ;;
     upgrade) action=update ;;
     *) fail "Unknown command: $action. Run with --help for usage." ;;
   esac
@@ -695,6 +738,7 @@ main() {
   case "$action" in
     install) install_deployment "$install_dir" ;;
     update) update_deployment "$install_dir" ;;
+    setup-backup) setup_backup "$install_dir" ;;
     restore-config) restore_config "$install_dir" "$2" ;;
   esac
 }

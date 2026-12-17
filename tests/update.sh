@@ -90,17 +90,38 @@ if [[ "${1:-}" == --worker ]]; then
       *) return 99 ;;
     esac
   }
-  rclone() {
-    event "rclone $*"
-    case "$1" in
-      listremotes) if [[ "$scenario" != restore-no-remote ]]; then printf 'd:\n'; fi ;;
-      copyto|delete) ;;
-      *) return 99 ;;
-    esac
-  }
+  BACKUP_CONFIG="$case_dir/host/private/rclone.conf"
+  mkdir -m 700 "$case_dir/host/private" "$case_dir/bin"
+  if [[ "$scenario" != host-no-config ]]; then
+    echo '[d]' > "$BACKUP_CONFIG"
+    chmod 600 "$BACKUP_CONFIG"
+    if [[ "$scenario" == restore-no-remote ]]; then echo '[other]' > "$BACKUP_CONFIG"; fi
+  fi
+  # A default config or environment remote must never authorize a backup.
+  export RCLONE_CONFIG="$case_dir/unrelated.conf" RCLONE_CONFIG_D_TYPE=local
+  echo '[d]' > "$RCLONE_CONFIG"
+  cat > "$case_dir/bin/rclone" <<'MOCK'
+#!/bin/bash
+set -eu
+testdir=${0%/bin/rclone}
+[[ ! -v RCLONE_CONFIG && ! -v RCLONE_CONFIG_D_TYPE &&
+   $1 == --config && $2 == "$testdir/host/private/rclone.conf" && $3 == --ask-password=false ]] || exit 99
+conf=$2
+shift 3
+echo "rclone $*" >> "$testdir/events"
+case $1 in
+  listremotes) sed -n 's/^\[\(.*\)\]$/\1:/p' "$conf" ;;
+  lsd) [[ $2 == d: && ! -e "$testdir/auth-error" ]] ;;
+  copyto) [[ $3 == d:data/bitwarden/vaultwarden-full-*.tar.gz ]] ;;
+  delete) [[ $2 == d:data/bitwarden ]] ;;
+  *) exit 99 ;;
+esac
+MOCK
+  chmod +x "$case_dir/bin/rclone"
+  export PATH="$case_dir/bin:$PATH"
   curl() {
     event "curl $*"
-    [[ "${@: -1}" == 'https://vault.example.com/alive' ]] || return 99
+    [[ "${!#}" == 'https://vault.example.com/alive' ]] || return 99
     if [[ "$scenario" == *timeout ]]; then printf 503; return; fi
     printf 200
   }
@@ -244,13 +265,25 @@ if [[ "${1:-}" == --worker ]]; then
     host-*)
       export DOMAIN=vault.example.com ACME_EMAIL=admin@example.com SIGNUPS_ALLOWED=false
       main install
-      if [[ "$scenario" == host-daily ]]; then
+      if [[ "$scenario" == host-setup* ]]; then
+        echo 'old job' > "$BACKUP_PROGRAM"
+        cp "$BACKUP_DEFAULT" "$case_dir/original-default"
+        cp "$SYSTEMD_DIR/vaultwarden-backup.timer" "$case_dir/original-timer"
+        if [[ "$scenario" == host-setup-bad ]]; then chmod 644 "$BACKUP_CONFIG"; fi
+        if [[ "$scenario" == host-setup-denied ]]; then touch "$case_dir/auth-error"; fi
+        event setup
+        main setup-backup
+      elif [[ "$scenario" == host-daily* ]]; then
+        if [[ "$scenario" == host-daily-link ]]; then
+          rm "$BACKUP_CONFIG"
+          ln -s "$RCLONE_CONFIG" "$BACKUP_CONFIG"
+        fi
         printf 'original-data\n' > "$INSTALL_DIR/data/db.sqlite3"
         # Execute the generated job. Substitute only root and the two host paths.
         sed -e 's@source /etc/default/vaultwarden-backup@source "$BACKUP_DEFAULT"@' \
             -e 's@/run/lock/vaultwarden-backup.lock@$case_dir/backup.lock@' \
             -e 's/${EUID:-$(id -u)}/0/' "$BACKUP_PROGRAM" > "$case_dir/run-job.sh"
-        export -f docker event rclone flock install
+        export -f docker event flock install
         export case_dir events scenario BACKUP_DEFAULT daily=yes
         bash "$case_dir/run-job.sh"
       elif [[ "$scenario" == host-update ]]; then
@@ -462,7 +495,7 @@ ordered_events() {
     i<=n && index($0,s[i])==1 { i++ } END { exit !(i>n) }' "$events" || die "$scenario: wrong order ($steps)"
 }
 
-for scenario in host-daily host-update host-missing-caddy host-port-busy \
+for scenario in host-daily host-daily-link host-no-config host-setup host-setup-bad host-setup-denied host-update host-missing-caddy host-port-busy \
   restore-old restore-empty restore-no-remote restore-not-empty restore-stopped-container restore-standalone-container restore-retagged-container \
   restore-incomplete restore-no-db restore-corrupt restore-extract-fails restore-copy-fails restore-pull-fails restore-up-fails restore-timer-fails restore-timeout; do
   case_dir="$test_root/$scenario"
@@ -472,7 +505,7 @@ for scenario in host-daily host-update host-missing-caddy host-port-busy \
   dir="$case_dir/install"; host="$case_dir/host"; events="$case_dir/events"
   site="$host/sites/vaultwarden.caddy"
   case "$scenario" in
-    host-daily|host-update|restore-old|restore-empty|restore-no-remote) expected=0 ;;
+    host-daily|host-setup|host-no-config|host-update|restore-old|restore-empty|restore-no-remote) expected=0 ;;
     restore-up-fails) expected=23 ;;
     restore-extract-fails|restore-copy-fails) expected=22 ;;
     restore-pull-fails) expected=20 ;;
@@ -498,10 +531,31 @@ for scenario in host-daily host-update host-missing-caddy host-port-busy \
   fi
 
   case "$scenario" in
+    host-no-config)
+      contains "$events" 'systemctl disable --now vaultwarden-backup.timer'
+      absent "$events" 'rclone ' ;;
+    host-daily-link)
+      absent "$events" 'compose stop'
+      absent "$events" 'rclone copyto'
+      contains "$case_dir/output" 'private backup config' ;;
+    host-setup*)
+      cmp "$host/backup.default" "$case_dir/original-default"
+      cmp "$host/units/vaultwarden-backup.timer" "$case_dir/original-timer"
+      sed -n '/^setup$/,$p' "$events" > "$case_dir/setup-events"
+      contains "$case_dir/setup-events" lock
+      absent "$case_dir/setup-events" systemctl
+      absent "$case_dir/setup-events" docker
+      if [[ "$scenario" == host-setup ]]; then
+        contains "$host/backup.sh" 'backup_rclone copyto'
+      else
+        contains "$host/backup.sh" 'old job'
+      fi ;;
     host-daily|host-update)
       if [[ "$scenario" == host-daily ]]; then
         files=("$dir"/backups/vaultwarden-full-*.tar.gz)
         contains "$events" 'rclone copyto'
+        contains "$events" 'rclone delete d:data/bitwarden'
+        [[ $(stat -c %a "${files[0]}") == 600 ]] || die "Backup permissions"
       else
         files=("$dir"/backups/vaultwarden-upgrade-*.tar.gz)
         contains "${files[0]}.image" 'vaultwarden/server@sha256:old'
