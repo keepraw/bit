@@ -1,7 +1,6 @@
 ## 基本信息
 
-在服务器上用 root（管理员）运行以下命令。
-域名是安装时填写的那个。
+在服务器上用 root（管理员）运行以下命令。备份任务需要控制 Docker 和读取密码库数据，也由 root 执行。
 默认目录是 `/opt/vaultwarden`：`data/` 放密码库，`backups/` 放备份。
 Caddy 是服务器上负责 HTTPS 的程序，独占公网 80 和 443 端口。
 密码库只使用本机地址 `127.0.0.1:8100`。
@@ -61,27 +60,26 @@ bash /root/Bitwarden.sh update
 
 ## 备份
 
-每日备份在服务器时间 03:30 运行，默认保留 14 天。
-rclone 是上传备份的工具，它的登录信息不在备份里。
-没有配置名为 `d` 的远端存储时，定时备份不会启用。
-重装后也要用第一条命令重新配置同名远端 `d`。
+每天 03:30 备份，默认保留 14 天。定时任务只使用专用配置，不读取个人或 root 默认的 rclone 配置。
+在存储端创建只允许管理密码库备份的凭据。用它配置远端 `d`，使用加密存储（如 rclone crypt）。配置和解密密钥不在归档里，另行加密保管。
 ```bash
-rclone config
+install -d -m 700 /etc/vaultwarden-backup
+umask 077
+rclone --config /etc/vaultwarden-backup/rclone.conf config
+chmod 600 /etc/vaultwarden-backup/rclone.conf
+```
+
+**旧版切换**：普通升级不改备份任务。先下载新版脚本，保留原授权和旧脚本副本，再执行 `bash /root/Bitwarden.sh setup-backup`。它只替换备份脚本，定时器开关不变。验证失败时暂停定时器，恢复旧脚本和原开关。
+
+首次安装或恢复时，专用配置缺少 `d:` 就不会启用定时器。授权后先做一次备份（密码库会短暂停用），看到本次的 `vaultwarden-full-` 文件再启用定时器。
+```bash
+systemctl start vaultwarden-backup.service
+rclone --config /etc/vaultwarden-backup/rclone.conf lsf d:data/bitwarden
 systemctl enable --now vaultwarden-backup.timer
 systemctl list-timers vaultwarden-backup.timer
 ```
 
-- 成功：`NEXT` 一栏列出下次备份的时间。
-- 失败：用 `rclone listremotes` 检查是否列出了 `d:`。
-
-现在做一次完整备份，密码库会短暂停用：
-```bash
-systemctl start vaultwarden-backup.service
-rclone lsf d:data/bitwarden
-```
-
-- 成功：远端有本次新生成的 `vaultwarden-full-` 开头的文件。
-- 失败：用 `journalctl -u vaultwarden-backup.service -n 50 --no-pager` 查看原因。
+核对 `NEXT` 时间。失败时用 `journalctl -u vaultwarden-backup.service -n 50 --no-pager` 查看原因。
 
 ## 恢复
 
@@ -90,12 +88,11 @@ rclone lsf d:data/bitwarden
 安装 rclone：`apt-get update && apt-get install -y rclone`。
 按[安装命令](README.md#安装命令)只下载脚本，不要运行安装。
 目标目录必须不存在或为空，机器上不能有 Vaultwarden 容器（包括已停止的）。
-要恢复整个 `data/` 目录，不要只拷贝 `db.sqlite3`。
 
-如需从远端下载，先执行[备份](#备份)中以 `rclone config` 和 `rclone lsf` 开头的完整命令。
+如需从远端下载，先按[备份](#备份)恢复专用授权和解密密钥，再执行其中的 `lsf` 命令查看文件。
 把 `<备份文件名>` 换成远端列表中选定的 `.tar.gz` 文件名：
 ```bash
-rclone copyto 'd:data/bitwarden/<备份文件名>' '/root/<备份文件名>'
+rclone --config /etc/vaultwarden-backup/rclone.conf copyto 'd:data/bitwarden/<备份文件名>' '/root/<备份文件名>'
 ```
 - 成功：选中的文件出现在 `/root/` 下。
 - 失败：先核对远端名称和文件名。
