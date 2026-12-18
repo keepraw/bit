@@ -54,7 +54,7 @@ EOF_USAGE
 }
 
 require_root() {
-  [[ ${EUID:-$(id -u)} -eq 0 ]] || fail "Run this script as root."
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || fail "Run as root from /root: bash /root/Bitwarden.sh with the original arguments."
 }
 
 validate_domain() {
@@ -175,7 +175,7 @@ cleanup_update() {
     elif [[ "$exit_code" -ne 0 ]]; then
       log "Update did not complete. Pre-update backup: $UPDATE_ARCHIVE"
       log "Previous image reference: $UPDATE_ARCHIVE.image"
-      log "Check container logs. If reverting versions, restore the matching database backup too; see README.md."
+      log "Check container logs. If reverting versions, restore the matching database backup too; see DEPLOY.md."
     fi
   fi
 
@@ -306,14 +306,21 @@ name: vaultwarden
 services:
   vaultwarden:
     image: vaultwarden/server:latest
+    user: "10810:10810"
     restart: unless-stopped
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
     environment:
+      ROCKET_PORT: "8080"
+      UMASK: "077"
       DOMAIN: "https://${DOMAIN}"
       SIGNUPS_ALLOWED: "${SIGNUPS_ALLOWED}"
     volumes:
       - ./data:/data
     ports:
-      - "127.0.0.1:8100:80"
+      - "127.0.0.1:8100:8080"
 EOF_COMPOSE
 
   chmod 0600 "$install_dir/.env"
@@ -330,6 +337,7 @@ backup_ready() {
   [[ -d "$dir" && ! -L "$dir" && -O "$dir" && $(stat -c %a "$dir") == 700 &&
      -f "$BACKUP_CONFIG" && ! -L "$BACKUP_CONFIG" && -O "$BACKUP_CONFIG" &&
      $(stat -c %a:%h "$BACKUP_CONFIG") == 600:1 ]] || return 1
+  [[ $(backup_rclone config file 2>/dev/null | tail -n 1) == "$BACKUP_CONFIG" ]] || return 1
   backup_rclone listremotes 2>/dev/null | grep -Fx 'd:' >/dev/null
 }
 
@@ -374,7 +382,7 @@ flock -n 9 || {
   exit 0
 }
 
-if ! backup_ready; then
+if ! backup_ready || ! backup_rclone lsd d: >/dev/null 2>&1; then
   log "ERROR: check the private backup config $BACKUP_CONFIG and remote d: before retrying"
   exit 1
 fi
@@ -489,7 +497,7 @@ EOF_TIMER
 
   systemctl daemon-reload
 
-  if backup_ready; then
+  if backup_ready && backup_rclone lsd d: >/dev/null 2>&1; then
     systemctl enable --now vaultwarden-backup.timer
     log "Daily backup timer enabled for ${BACKUP_TIME}; remote: ${RCLONE_REMOTE}"
   else
@@ -501,6 +509,8 @@ EOF_TIMER
 }
 
 require_host_caddy() {
+  [[ ! -L "${CADDY_SITE%/*}" && ! -e "$CADDY_SITE" && ! -L "$CADDY_SITE" ]] ||
+    fail "Site already exists or directory is a link. Verify ownership before installing."
   command -v caddy >/dev/null 2>&1 && systemctl cat caddy.service >/dev/null 2>&1 || \
     fail "Host Caddy is required. Run keepraw/ops host/bootstrap.sh first."
   [[ -f "$CADDY_MAIN" && "$(cat "$CADDY_MAIN")" == 'import sites/*.caddy' ]] || \
@@ -518,12 +528,13 @@ write_site() {
   local domain=$1
   [[ ! -L "$CADDY_SITE" ]] || fail "Refusing to follow a symlink at $CADDY_SITE."
   if [[ ! -d "${CADDY_SITE%/*}" ]]; then install -d -m 0755 "${CADDY_SITE%/*}"; fi
-  cat > "$CADDY_SITE" <<EOF_SITE
+  (set -o noclobber; cat > "$CADDY_SITE" <<EOF_SITE
 $domain {
   encode zstd gzip
   reverse_proxy 127.0.0.1:8100
 }
 EOF_SITE
+  )
   chmod 0644 "$CADDY_SITE"
 }
 
@@ -618,6 +629,11 @@ restore_config() {
   stage="extracting .env, compose.yaml and data/"
   install -d -m 0750 "$install_dir"
   tar --keep-old-files -xzf "$archive" -C "$install_dir" -- .env compose.yaml data
+  chmod 600 "$install_dir/.env"
+  if grep -Fxq '    user: "10810:10810"' "$install_dir/compose.yaml"; then
+    [[ $(stat -c %u:%g "$install_dir/data") == 10810:10810 ]] ||
+      fail "Restored data owner does not match the recorded service identity."
+  fi
   stage="saving the independent pre-start data copy"
   install -d -m 0750 "$install_dir/backups"
   data_copy="$install_dir/backups/vaultwarden-before-first-start-$(date +%Y%m%d-%H%M%S)-$$.tar.gz"
@@ -678,12 +694,18 @@ install_deployment() {
   require_no_vaultwarden
   port_is_in_use 8100 && fail "TCP port 8100 is already in use."
 
+  if getent passwd 10810 >/dev/null || getent group 10810 >/dev/null; then
+    fail "Reserved container ID 10810 already assigned on host. Review identity before installation."
+  fi
   log "Creating a fresh installation in $install_dir"
   install -d -m 0750 \
     "$install_dir" \
     "$install_dir/data" \
     "$install_dir/backups"
 
+  # Only initialize the empty directory we just created, never change old data.
+  chown 10810:10810 "$install_dir/data"
+  chmod 0700 "$install_dir/data"
   write_compose_files "$install_dir" "$domain" "$acme_email" "$allow_signups"
   domain=$(saved_domain "$install_dir")
   write_site "$domain"
@@ -701,7 +723,7 @@ install_deployment() {
   log "Backup remote: ${RCLONE_REMOTE}"
   log "Run the same script again to update Vaultwarden, or pass 'update' explicitly."
   if [[ "$allow_signups" == true ]]; then
-    log "Registration is enabled. Create the first account, then disable registration as described in README.md."
+    log "Registration is enabled. Create the first account, then disable registration as described in DEPLOY.md."
   fi
 }
 

@@ -63,6 +63,11 @@ if [[ "${1:-}" == --worker ]]; then
 
   event() { printf '%s\n' "$*" >> "$events"; }
   require_root() { event root-check; }
+  chown() { [[ $1 == 10810:10810 && $2 == "$INSTALL_DIR/data" ]]; }
+  stat() {
+    if [[ $* == "-c %u:%g $INSTALL_DIR/data" ]]; then echo 10810:10810
+    else command stat "$@"; fi
+  }
   load_os_release() { event os-check; }
   install_base_packages() { event install-packages; }
   install_docker() { event install-docker; }
@@ -110,6 +115,7 @@ conf=$2
 shift 3
 echo "rclone $*" >> "$testdir/events"
 case $1 in
+  config) [[ $2 == file ]] && echo "$conf" ;;
   listremotes) sed -n 's/^\[\(.*\)\]$/\1:/p' "$conf" ;;
   lsd) [[ $2 == d: && ! -e "$testdir/auth-error" ]] ;;
   copyto) [[ $3 == d:data/bitwarden/vaultwarden-full-*.tar.gz ]] ;;
@@ -515,7 +521,13 @@ for scenario in host-daily host-daily-link host-no-config host-setup host-setup-
 
   if [[ "$status" == 0 ]]; then
     [[ "$(head -n 1 "$dir/compose.yaml")" == 'name: vaultwarden' ]] || die "Missing project name"
-    contains "$dir/compose.yaml" '"127.0.0.1:8100:80"'
+    if [[ $scenario == restore-old ]]; then
+      contains "$dir/compose.yaml" '"127.0.0.1:8100:80"'
+    else
+      contains "$dir/compose.yaml" '"127.0.0.1:8100:8080"'
+      contains "$dir/compose.yaml" 'user: "10810:10810"'
+      contains "$dir/compose.yaml" 'max-file: "3"'
+    fi
     contains "$dir/compose.yaml" './data:/data'
     for forbidden in 'container_name:' '  caddy:' 'networks:' '"80:80"' '"443:443'; do absent "$dir/compose.yaml" "$forbidden"; done
     [[ ! -e "$dir/Caddyfile" ]] || die "Left a local Caddyfile"

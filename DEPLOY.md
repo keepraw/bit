@@ -1,10 +1,12 @@
 ## 基本信息
 
-在服务器上用 root（管理员）运行以下命令。备份任务需要控制 Docker 和读取密码库数据，也由 root 执行。
+以下均由 root 在 /root 执行，指定 cd 的命令组在相应目录执行。备份任务需要控制 Docker 和读取密码库数据，也由 root 执行。
 默认目录是 `/opt/vaultwarden`：`data/` 放密码库，`backups/` 放备份。
 Caddy 是服务器上负责 HTTPS 的程序，独占公网 80 和 443 端口。
 密码库只使用本机地址 `127.0.0.1:8100`。
 镜像（运行服务的软件包）使用 `vaultwarden/server:latest`，是不固定版本的已知例外。
+
+仅新装使用独立容器数字身份 `10810:10810`，容器内监听 8080。宿主 8100 不变。系统 Docker 应采用普通 UID 映射，确认该编号未分配。升级和恢复沿用原 Compose，不改已有身份。由安装脚本按 .env 生成唯一 /etc/caddy/sites/vaultwarden.caddy。中断时保留目录，先核对容器和站点，切勿重装覆盖。
 
 ## 首次部署
 
@@ -15,14 +17,14 @@ bash /root/bootstrap.sh
 systemctl is-active caddy
 ```
 
-显示 `active` 后，执行 [README 的安装命令](README.md#安装命令)。
+显示 `active` 后先限制入口仅管理员可访问。下载 `curl -fsSL https://raw.githubusercontent.com/keepraw/bit/main/Bitwarden.sh -o /root/Bitwarden.sh`，成功后执行 `bash /root/Bitwarden.sh install`。按提示输入域名和邮箱。
 - 成功：能通过自己的域名打开密码库并创建账户。
-  随即[关闭注册](README.md#关闭注册)。
+  随即在 /opt/vaultwarden 执行 `sed -i 's/^SIGNUPS_ALLOWED=true$/SIGNUPS_ALLOWED=false/' .env && docker compose up -d --no-deps vaultwarden`。用 `docker compose top vaultwarden` 和 `stat -c '%u:%g' data data/db.sqlite3` 核对身份和写入，确认注册已关闭再开放。
 - 失败：核对域名和端口，用 `journalctl -u caddy -n 50 --no-pager` 查看 Caddy 的报错。
 
 ## 升级
 
-先按[安装命令](README.md#安装命令)只下载脚本，再升级正在运行的密码库：
+先按[首次部署](#首次部署)只下载脚本，再升级正在运行的密码库：
 ```bash
 bash /root/Bitwarden.sh update
 ```
@@ -60,7 +62,7 @@ bash /root/Bitwarden.sh update
 
 ## 备份
 
-每天 03:30 备份，默认保留 14 天。定时任务只使用专用配置，不读取个人或 root 默认的 rclone 配置。
+本地 backups 目录须使用加密存储，归档只压缩。每天 03:30 备份，默认保留 14 天。定时任务只使用专用配置，不读取个人或 root 默认的 rclone 配置。
 在存储端创建只允许管理密码库备份的凭据。用它配置远端 `d`，使用加密存储（如 rclone crypt）。配置和解密密钥不在归档里，另行加密保管。
 ```bash
 install -d -m 700 /etc/vaultwarden-backup
@@ -79,14 +81,14 @@ systemctl enable --now vaultwarden-backup.timer
 systemctl list-timers vaultwarden-backup.timer
 ```
 
-核对 `NEXT` 时间。失败时用 `journalctl -u vaultwarden-backup.service -n 50 --no-pager` 查看原因。
+核对 `NEXT` 时间、异机加密副本并定期隔离试恢复。失败时用 `journalctl -u vaultwarden-backup.service -n 50 --no-pager` 查看原因。
 
 ## 恢复
 
 要在重装后的服务器上恢复密码库，先装好 [Docker 和 Compose](https://docs.docker.com/engine/install/)（用来运行密码库）。
 按[首次部署](#首次部署)中的 `host/bootstrap.sh` 装好宿主机 Caddy。
 安装 rclone：`apt-get update && apt-get install -y rclone`。
-按[安装命令](README.md#安装命令)只下载脚本，不要运行安装。
+按[首次部署](#首次部署)只下载脚本，不要运行安装。
 目标目录必须不存在或为空，机器上不能有 Vaultwarden 容器（包括已停止的）。
 
 如需从远端下载，先按[备份](#备份)恢复专用授权和解密密钥，再执行其中的 `lsf` 命令查看文件。
