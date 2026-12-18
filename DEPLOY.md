@@ -6,7 +6,7 @@ Caddy 是服务器上负责 HTTPS 的程序，独占公网 80 和 443 端口。
 密码库只使用本机地址 `127.0.0.1:8100`。
 镜像（运行服务的软件包）使用 `vaultwarden/server:latest`，是不固定版本的已知例外。
 
-仅新装使用独立容器数字身份 `10810:10810`，容器内监听 8080。宿主 8100 不变。系统 Docker 应采用普通 UID 映射，确认该编号未分配。升级和恢复沿用原 Compose，不改已有身份。由安装脚本按 .env 生成唯一 /etc/caddy/sites/vaultwarden.caddy。中断时保留目录，先核对容器和站点，切勿重装覆盖。
+使用独立容器数字身份 `10810:10810`，容器内监听 8080。宿主 8100 不变。系统 Docker 应采用普通 UID 映射，确认该编号未分配。需要 Python 3。旧 root 容器禁止直接升级，先停写、停机冷备，再按恢复步骤迁移。由安装脚本按 .env 生成唯一 /etc/caddy/sites/vaultwarden.caddy。中断时保留目录，先核对容器和站点，切勿重装覆盖。
 
 ## 首次部署
 
@@ -99,6 +99,7 @@ rclone --config /etc/vaultwarden-backup/rclone.conf copyto 'd:data/bitwarden/<�
 - 成功：选中的文件出现在 `/root/` 下。
 - 失败：先核对远端名称和文件名。
 
+旧版标准 root 归档须在隔离空主机明确给下方命令追加 `--migrate-user`。它只改变解包副本的身份和内部端口，保留原归档和启动前副本。切换前验证解密和附件，失败则停新服务并恢复旧机原镜像与原库。
 从本机文件恢复时，把 `<备份绝对路径>` 换成选定的 `.tar.gz` 文件的完整路径：
 ```bash
 bash /root/Bitwarden.sh restore-config '<备份绝对路径>'

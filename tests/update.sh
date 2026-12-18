@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 022
 
 # No root privileges, Docker daemon, network, or changes outside a temporary
 # directory are needed. Docker, directory permissions, and the system-wide lock
@@ -63,7 +64,12 @@ if [[ "${1:-}" == --worker ]]; then
 
   event() { printf '%s\n' "$*" >> "$events"; }
   require_root() { event root-check; }
-  chown() { [[ $1 == 10810:10810 && $2 == "$INSTALL_DIR/data" ]]; }
+  chown() {
+    if [[ $1 == -hR ]]; then
+      [[ $scenario == restore-old && $2 == 10810:10810 && $3 == "$INSTALL_DIR/data" ]] || return 99
+      event migrate-copy
+    else [[ $1 == 10810:10810 && $2 == "$INSTALL_DIR/data" ]]; fi
+  }
   stat() {
     if [[ $* == "-c %u:%g $INSTALL_DIR/data" ]]; then echo 10810:10810
     else command stat "$@"; fi
@@ -156,6 +162,8 @@ MOCK
         esac ;;
       container)
         case "$4" in
+          '{{.Config.User}}')
+            if [[ $scenario == root-container ]]; then echo 0:0; else echo 10810:10810; fi ;;
           '{{.State.Running}}')
             if [[ "$scenario" == stopped ]]; then printf 'false\n'; else printf 'true\n'; fi
             ;;
@@ -212,6 +220,10 @@ MOCK
           config)
             [[ "$scenario" != invalid-config ]] || return 10
             case "${2:-}" in
+              --format)
+                if grep -Fxq '    user: "10810:10810"' "$file"; then
+                  echo '{"services":{"vaultwarden":{"user":"10810:10810"}}}'
+                else echo '{"services":{"vaultwarden":{}}}'; fi ;;
               --images) printf 'vaultwarden/server:latest\n' ;;
               --services) printf 'vaultwarden\n'; if [[ "$layout" == old ]]; then printf 'caddy\n'; fi ;;
             esac
@@ -304,7 +316,7 @@ MOCK
       archive="$case_dir/trusted backup.tar.gz"
       legacy_files "$src"
       members=(.env compose.yaml data)
-      if [[ "$scenario" == restore-old ]]; then
+      if [[ "$scenario" == restore-old* ]]; then
         sed -i 's|image: vaultwarden/server:latest|image: vaultwarden/server:test-pinned|' "$src/compose.yaml"
         members+=(Caddyfile)
       else
@@ -323,7 +335,8 @@ MOCK
       command tar -C "$src" -czf "$archive" "${members[@]}"
       if [[ "$scenario" == restore-corrupt ]]; then truncate -s -6 "$archive"; fi
       export DOMAIN=wrong.example.org
-      main restore-config "$archive"
+      if [[ $scenario == restore-old ]]; then main restore-config "$archive" --migrate-user
+      else main restore-config "$archive"; fi
       exit 0 ;;
   esac
 
@@ -335,6 +348,7 @@ MOCK
       write_compose_files "$INSTALL_DIR" vault.example.com admin@example.com false
     fi
     printf 'original-data\n' > "$INSTALL_DIR/data/db.sqlite3"
+    if [[ $scenario == root-compose ]]; then sed -i '/^    user:/d' "$INSTALL_DIR/compose.yaml"; fi
     cp -- "$INSTALL_DIR/.env" "$INSTALL_DIR/compose.yaml" "$case_dir/original/"
     if [[ "$scenario" == invalid-directory ]]; then rm -- "$INSTALL_DIR/compose.yaml"; fi
     if [[ "$scenario" == invalid-directory || "$scenario" == update-rejects-legacy ]]; then
@@ -375,7 +389,7 @@ same_config() {
   done
 }
 
-for scenario in update auto-update upgrade-alias spaces fallback-image up-to-date pull-fails backup-fails \
+for scenario in root-container root-compose update auto-update upgrade-alias spaces fallback-image up-to-date pull-fails backup-fails \
   backup-interrupted restart-fails stop-fails unhealthy lock-busy invalid-directory wrong-mount stopped \
   external-database old-compose invalid-config no-container missing-install update-rejects-legacy \
   auto-install install-existing help invalid-command; do
@@ -486,7 +500,7 @@ for scenario in update auto-update upgrade-alias spaces fallback-image up-to-dat
     absent "$events" rclone
   fi
   case "$scenario" in
-    lock-busy|invalid-directory|wrong-mount|stopped|external-database|old-compose|invalid-config|no-container|missing-install|install-existing|invalid-command)
+    root-compose|root-container|lock-busy|invalid-directory|wrong-mount|stopped|external-database|old-compose|invalid-config|no-container|missing-install|install-existing|invalid-command)
       absent "$events" 'compose pull'
       ;;
   esac
@@ -502,7 +516,7 @@ ordered_events() {
 }
 
 for scenario in host-daily host-daily-link host-no-config host-setup host-setup-bad host-setup-denied host-update host-missing-caddy host-port-busy \
-  restore-old restore-empty restore-no-remote restore-not-empty restore-stopped-container restore-standalone-container restore-retagged-container \
+  restore-old restore-old-no-consent restore-empty restore-no-remote restore-not-empty restore-stopped-container restore-standalone-container restore-retagged-container \
   restore-incomplete restore-no-db restore-corrupt restore-extract-fails restore-copy-fails restore-pull-fails restore-up-fails restore-timer-fails restore-timeout; do
   case_dir="$test_root/$scenario"
   mkdir -p "$case_dir"
@@ -522,7 +536,10 @@ for scenario in host-daily host-daily-link host-no-config host-setup host-setup-
   if [[ "$status" == 0 ]]; then
     [[ "$(head -n 1 "$dir/compose.yaml")" == 'name: vaultwarden' ]] || die "Missing project name"
     if [[ $scenario == restore-old ]]; then
-      contains "$dir/compose.yaml" '"127.0.0.1:8100:80"'
+      contains "$dir/compose.yaml" '"127.0.0.1:8100:8080"'
+      contains "$dir/compose.yaml" 'user: "10810:10810"'
+      contains "$dir/compose.yaml" 'ROCKET_PORT: "8080"'
+      contains "$events" 'migrate-copy'
     else
       contains "$dir/compose.yaml" '"127.0.0.1:8100:8080"'
       contains "$dir/compose.yaml" 'user: "10810:10810"'
@@ -591,6 +608,11 @@ for scenario in host-daily host-daily-link host-no-config host-setup host-setup-
           absent "$events" 'compose up'
           if [[ "$scenario" == *container ]]; then contains "$case_dir/output" "Use 'update'."; fi
           if [[ "$scenario" == restore-not-empty ]]; then contains "$dir/.keep" keep; fi ;;
+        restore-old-no-consent)
+          absent "$events" 'compose up'
+          absent "$events" 'migrate-copy'
+          contains "$case_dir/output" 'Expected non-root Compose identity'
+          diff -r -- "$src/data" "$dir/data" || die "Changed original data" ;;
         restore-extract-fails|restore-copy-fails)
           cmp -- "$src/data/db.sqlite3" "$dir/data/db.sqlite3" || die "Partial restore removed data"
           contains "$case_dir/output" 'No completed pre-start copy'

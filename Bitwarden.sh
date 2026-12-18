@@ -40,7 +40,7 @@ trap on_error ERR
 usage() {
   cat <<'EOF_USAGE'
 Usage: bash Bitwarden.sh [install|update|auto|setup-backup|--help]
-       bash Bitwarden.sh restore-config /path/to/vaultwarden-backup.tar.gz
+       bash Bitwarden.sh restore-config /path/to/vaultwarden-backup.tar.gz [--migrate-user]
 
   auto     Install if INSTALL_DIR does not exist; otherwise update (default).
   install  Create a fresh deployment; refuse to overwrite an existing directory.
@@ -93,7 +93,7 @@ load_os_release() {
 
 install_base_packages() {
   apt-get update
-  apt-get install -y ca-certificates curl rclone util-linux
+  apt-get install -y ca-certificates curl rclone util-linux python3
 }
 
 install_docker() {
@@ -182,6 +182,35 @@ cleanup_update() {
   exit "$exit_code"
 }
 
+check_admin_files() {
+  local dir=$1 path
+  for path in "$dir" "$dir/.env" "$dir/compose.yaml" "$dir/backups"; do
+    [[ ! -L $path ]] || fail "Unexpected deployment symlink."
+    [[ -e $path ]] || continue
+    [[ -O $path && -z $(find "$path" -maxdepth 0 -perm /022 -print -quit) ]] ||
+      fail "Protect deployment files and backups from non-administrator writes."
+  done
+}
+
+check_runtime_config() {
+  local dir=$1
+  if getent passwd 10810 >/dev/null || getent group 10810 >/dev/null; then
+    fail "Container identity 10810 conflicts with a host account or group."
+  fi
+  [[ -d $dir/data && ! -L $dir/data && $(stat -c %u:%g "$dir/data") == 10810:10810 ]] ||
+    fail "Unexpected data owner. Migrate a cold backup on a clean host first."
+  compose "$dir" config --format json | python3 -I -c '
+import json, sys
+services = json.load(sys.stdin)["services"]
+sys.exit(0 if set(services) == {"vaultwarden"} and services["vaultwarden"].get("user") == "10810:10810" else 1)
+' || fail "Expected non-root Compose identity 10810:10810. See DEPLOY.md for offline migration."
+}
+
+check_container_user() {
+  [[ -n $1 && $(docker container inspect --format '{{.Config.User}}' "$1") == 10810:10810 ]] ||
+    fail "Unexpected Vaultwarden runtime identity. Stop and check the original deployment."
+}
+
 running_sqlite_container() (
   set -e
   local install_dir=$1 container_id data_mount container_env entry
@@ -189,6 +218,7 @@ running_sqlite_container() (
   [[ -n "$container_id" && "$container_id" != *$'\n'* ]] || fail "Expected exactly one existing Vaultwarden container."
   [[ "$(docker container inspect --format '{{.State.Running}}' "$container_id")" == true ]] || \
     fail "Vaultwarden is not running. Resolve the existing service problem before updating."
+  check_container_user "$container_id"
   data_mount=$(docker container inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Type}}:{{.Source}}{{end}}{{end}}' "$container_id")
   [[ "$data_mount" == "bind:$install_dir/data" ]] || fail "The running container does not use $install_dir/data. Refusing an unsafe backup."
   container_env=$(docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$container_id")
@@ -221,7 +251,8 @@ update_deployment() {
   [[ -d "$install_dir/data" && ! -L "$install_dir/data" ]] || \
     fail "Expected a local data directory at $install_dir/data. External data needs a separate backup procedure."
 
-  for command_name in docker tar gzip flock; do
+  check_admin_files "$install_dir"
+  for command_name in docker tar gzip flock python3; do
     command -v "$command_name" >/dev/null 2>&1 || fail "Required command is missing: $command_name"
   done
   docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is required."
@@ -235,6 +266,7 @@ update_deployment() {
   fi
   acquire_update_lock
   compose "$install_dir" config --quiet
+  check_runtime_config "$install_dir"
   container_id=$(running_sqlite_container "$install_dir")
 
   previous_image=$(docker container inspect --format '{{.Image}}' "$container_id")
@@ -275,6 +307,7 @@ update_deployment() {
   log "Starting the new Vaultwarden image and waiting up to ${UPDATE_WAIT_TIMEOUT}s for readiness..."
   compose "$install_dir" up -d --no-deps --pull never --wait --wait-timeout "$UPDATE_WAIT_TIMEOUT" vaultwarden
 
+  check_container_user "$(compose "$install_dir" ps -q vaultwarden)"
   log "Vaultwarden update completed. Caddy, configuration, and scheduled backups were left unchanged."
   log "Keep $UPDATE_ARCHIVE and its .image file until the update has been verified."
 }
@@ -347,7 +380,7 @@ write_backup_script() {
   {
     printf '%s\n' '#!/usr/bin/env bash' 'set -Eeuo pipefail' 'umask 077'
     printf 'readonly BACKUP_CONFIG=%q\n' "$BACKUP_CONFIG"
-    declare -f backup_rclone backup_ready
+    declare -f backup_rclone backup_ready check_container_user check_admin_files fail
     cat <<'EOF_BACKUP'
 
 # shellcheck disable=SC1091
@@ -375,6 +408,7 @@ command -v rclone >/dev/null 2>&1 || {
   exit 1
 }
 
+check_admin_files "$INSTALL_DIR"
 install -d -m 0750 "$BACKUP_DIR"
 exec 9>"/run/lock/vaultwarden-backup.lock"
 flock -n 9 || {
@@ -400,6 +434,7 @@ restart_vaultwarden() {
 }
 trap restart_vaultwarden EXIT
 
+check_container_user "$(docker compose --project-directory "$INSTALL_DIR" -f "$INSTALL_DIR/compose.yaml" ps -q vaultwarden)"
 log "Stopping Vaultwarden briefly for a consistent backup"
 docker compose --project-directory "$INSTALL_DIR" -f "$INSTALL_DIR/compose.yaml" stop vaultwarden
 vaultwarden_stopped=true
@@ -602,6 +637,26 @@ check_archive() {
     ' || fail "Incomplete or invalid SQLite backup: $archive"
 }
 
+# Only the extracted, backed-up copy of a known single-service layout is eligible.
+migrate_restored_user() {
+  local dir=$1 draft unsafe
+  unsafe=$(find "$dir/data" ! -type d ! -type f -print -quit)
+  [[ -z $unsafe ]] || fail "Only regular data files and directories can be migrated."
+  draft=$(mktemp "$dir/.compose.XXXXXXXX")
+  awk '
+    /^    (user|privileged|entrypoint|command):/ || /^      (ROCKET_PORT|UMASK):/ { bad=1 }
+    /^  vaultwarden:$/ { service++; print; print "    user: \"10810:10810\""; next }
+    /^    environment:$/ { env++; print; print "      ROCKET_PORT: \"8080\"\n      UMASK: \"077\""; next }
+    /^      - "127\.0\.0\.1:8100:80"$/ { port++; sub(/8100:80/, "8100:8080") }
+    { print }
+    END { if (bad || service!=1 || env!=1 || port!=1) exit 1 }
+  ' "$dir/compose.yaml" >"$draft" || fail "Unsupported archived Compose layout. No service started."
+  compose_file "$dir" "$draft" config --quiet
+  mv -T "$draft" "$dir/compose.yaml"
+  chown -hR 10810:10810 "$dir/data"
+  chmod 0700 "$dir/data"
+}
+
 restore_config() {
   local install_dir=$1 archive=$2 domain services data_copy="" stage="checking archive"
   umask 077
@@ -626,9 +681,13 @@ restore_config() {
   command -v rclone >/dev/null 2>&1 || fail "Install rclone before restoring."
   port_is_in_use 8100 && fail "TCP port 8100 is already in use."
 
+  if getent passwd 10810 >/dev/null || getent group 10810 >/dev/null; then
+    fail "Reserved container ID is assigned on this host."
+  fi
   stage="extracting .env, compose.yaml and data/"
   install -d -m 0750 "$install_dir"
   tar --keep-old-files -xzf "$archive" -C "$install_dir" -- .env compose.yaml data
+  check_admin_files "$install_dir"
   chmod 600 "$install_dir/.env"
   if grep -Fxq '    user: "10810:10810"' "$install_dir/compose.yaml"; then
     [[ $(stat -c %u:%g "$install_dir/data") == 10810:10810 ]] ||
@@ -649,11 +708,16 @@ restore_config() {
     $'vaultwarden\ncaddy'|$'caddy\nvaultwarden') convert_legacy_compose "$install_dir" ;;
     *) fail "Unrecognized services in the archived compose.yaml." ;;
   esac
+  if [[ ${3:-} == --migrate-user ]]; then
+    migrate_restored_user "$install_dir"
+  fi
+  check_runtime_config "$install_dir"
   write_site "$domain"
   compose "$install_dir" config --quiet
   stage="pulling the saved image reference and starting Vaultwarden"
   compose "$install_dir" pull vaultwarden
   compose "$install_dir" up -d --no-deps --wait --wait-timeout "$UPDATE_WAIT_TIMEOUT" vaultwarden
+  check_container_user "$(compose "$install_dir" ps -q vaultwarden)"
   stage="validating and reloading Caddy"
   reload_caddy
   stage="installing the backup script and timer"
@@ -713,7 +777,9 @@ install_deployment() {
 
   compose "$install_dir" config --quiet
   compose "$install_dir" pull vaultwarden
-  compose "$install_dir" up -d vaultwarden
+  check_runtime_config "$install_dir"
+  compose "$install_dir" up -d --wait --wait-timeout "$UPDATE_WAIT_TIMEOUT" vaultwarden
+  check_container_user "$(compose "$install_dir" ps -q vaultwarden)"
   reload_caddy
 
   log "Deployment completed: https://${domain}"
@@ -732,7 +798,7 @@ main() {
   local install_dir=${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}
 
   if [[ "$action" == restore-config ]]; then
-    [[ $# -eq 2 ]] || fail "Usage: bash Bitwarden.sh restore-config /path/to/archive.tar.gz"
+    [[ $# -eq 2 || ( $# -eq 3 && $3 == --migrate-user ) ]] || fail "Usage: bash Bitwarden.sh restore-config /path/to/archive.tar.gz [--migrate-user]"
   else
     [[ $# -le 1 ]] || fail "Too many arguments. Run with --help for usage."
   fi
@@ -744,6 +810,7 @@ main() {
   esac
 
   require_root
+  unset DOCKER_HOST DOCKER_CONTEXT
   [[ "$install_dir" == /* && "$install_dir" != / ]] || fail "INSTALL_DIR must be an absolute path other than /."
   [[ "$action" != restore-config || ! -L "$install_dir" ]] || fail "Restore target must not be a symlink."
   if [[ -d "$install_dir" ]]; then
@@ -761,7 +828,7 @@ main() {
     install) install_deployment "$install_dir" ;;
     update) update_deployment "$install_dir" ;;
     setup-backup) setup_backup "$install_dir" ;;
-    restore-config) restore_config "$install_dir" "$2" ;;
+    restore-config) restore_config "$install_dir" "$2" "${3:-}" ;;
   esac
 }
 
