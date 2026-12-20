@@ -1,5 +1,3 @@
-<!-- ops:version bd81365 -->
-
 <!-- ops:common:start 这一段从 keepraw/ops 的 AGENTS-common.md 原样复制，不要在项目里改 -->
 ## 通用规则
 
@@ -23,27 +21,17 @@
 
 ### 部署
 
-部署遵循 keepraw/ops 的 [`DEPLOY-STANDARD.md`](https://github.com/keepraw/ops/blob/main/DEPLOY-STANDARD.md)。不得自行更改部署架构。现有方案无法满足需求时，暂停并征求用户意见。
+按 [keepraw/ops 部署规范](https://github.com/keepraw/ops/blob/main/DEPLOY-STANDARD.md) 执行。不得自行更改部署架构。已批准的例外只在本项目说明。
 
-- 80 和 443 端口仅供宿主机 Caddy 使用。项目不另设反向代理，不自带证书或 CA。
-- 容器端口只绑定 `127.0.0.1`，不得更换 `DEPLOY.md` 中登记的端口号。
-- 新项目从 keepraw/ops 的 [`registry.md`](https://github.com/keepraw/ops/blob/main/registry.md#端口登记) 选取下一段空闲端口，并在任务报告中注明范围。
-- 系统管理由 root 或已有权限的管理员执行，日常任务默认使用普通账号。不要写死用户名、隐式调用 sudo 或为 AI 助手授予系统管理权限。
-- 先核对实际运行账号、文件属主和凭据来源。升级保留原账号和数据。个人任务可复用运行账号的 rclone 授权，不默认复制整份配置。敏感备份单独授权。
-- 宿主机部署目录为 `/opt/<项目名>`。原生用户服务保留原账号的家目录和配置。使用 Compose 时设置 `name:`，省略 `container_name`，不创建自定义网络。
-- 站点配置从仓库的 `deploy/site.caddy` 复制，或由安装脚本生成。服务器上只保留 `/etc/caddy/sites/<项目名>.caddy` 一份。
-- 修改部署时（包括运行账号、授权来源、端口、域名、数据位置和备份方式），同步更新 `DEPLOY.md`。端口变更还需提醒用户更新 keepraw/ops 的 `registry.md`。
+- 宿主环境由 ops 一次准备。80/443 归宿主 Caddy。项目只管理自己的站点，验证后重载。
+- 管理和 Web 入口只绑定 `127.0.0.1`。沿用登记端口，有新监听时更新 [registry.md](https://github.com/keepraw/ops/blob/main/registry.md#端口登记)。
+- 管理操作由 root 或已有权限的管理员执行，日常任务用普通账号。不要隐式提权、写死个人账号或给 AI 助手系统管理权限。
+- 升级保留原账号、配置、数据和授权。敏感备份单独授权。运行版本可追溯，恢复使用备份对应的版本。
 
 ### 文档
 
-| 文件 | 章节名称和顺序（固定） |
-| --- | --- |
-| `README.md` | 这是什么、本地运行、测试、配置、部署 |
-| `DEPLOY.md` | 基本信息、首次部署、升级、备份、恢复、下线 |
-
-`README.md` 的“部署”一节只写“见 DEPLOY.md”。
-
-文档使用平实的中文，注明具体命令和路径。行为变更时同步更新文档。
+- 用平实的中文写明命令和路径。部署变化同步更新 `DEPLOY.md` 的基本信息、首次部署、升级、备份、恢复、下线六节。
+- 新项目 `README.md` 依次介绍这是什么、本地运行、测试、配置、部署。部署一节链接 `DEPLOY.md`，可附一键命令和必要前提。
 
 ### Git
 
@@ -52,7 +40,6 @@
 <!-- ops:common:end -->
 
 ## 本项目
-以下内容优先于上面的通用规则。
 
 ### 这是什么
 在 Debian / Ubuntu 上安装、升级、备份和恢复 Vaultwarden 的单文件 Bash 脚本。
@@ -71,9 +58,9 @@ Bash、Docker Engine、Docker Compose v2、Vaultwarden（本地 SQLite）、宿�
 - 独立的格式、类型检查命令：未知。
 
 ### 不许动的地方
-保留 `./data:/data`、归档格式、升级前镜像引用和配套数据回退机制。不要在普通升级时迁移入口、重写配置、更新 Caddy 或清理镜像。备份定时器、rclone 远端名和镜像标签沿用现有约定。
+保留 `./data:/data`、归档格式、升级前镜像引用和配套数据回退机制。普通升级只替换 Compose 镜像摘要，不迁移入口、重写 .env、更新 Caddy 或清理镜像。保留备份定时器和 rclone 远端名。
 
 ### 本项目的特殊约定
 - 站点文件由 `Bitwarden.sh` 按 `.env` 里的 `DOMAIN` 生成：域名在安装时填写，安装入口只下载一个脚本。宿主机只保留 `/etc/caddy/sites/vaultwarden.caddy`。
 - README 和 DEPLOY.md 面向非工程师，保持简短：README 不超过 100 行，DEPLOY.md 不超过 130 行；同一件事只写在一处；不写脚本内部实现。
-- Vaultwarden 使用 `latest`；升级比较实际镜像 ID，记录旧镜像 digest（无 digest 时记录 ID）。
+- 安装和升级解析 `vaultwarden/server:latest`，按摘要启动。比较实际镜像 ID，记录旧镜像摘要（没有摘要时记录 ID）。恢复不追最新版本。

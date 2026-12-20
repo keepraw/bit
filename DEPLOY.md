@@ -4,29 +4,29 @@
 默认目录是 `/opt/vaultwarden`：`data/` 放密码库，`backups/` 放备份。
 Caddy 是服务器上负责 HTTPS 的程序，独占公网 80 和 443 端口。
 密码库只使用本机地址 `127.0.0.1:8100`。
-镜像（运行服务的软件包）使用 `vaultwarden/server:latest`，是不固定版本的已知例外。
+安装和升级时查询 `vaultwarden/server:latest`，启动和备份使用 `compose.yaml` 里的固定摘要。日常重启不会自动升级。
 
 使用独立容器数字身份 `10810:10810`，容器内监听 8080。宿主 8100 不变。系统 Docker 应采用普通 UID 映射，确认该编号未分配。需要 Python 3。旧 root 容器禁止直接升级，先停写、停机冷备，再按恢复步骤迁移。由安装脚本按 .env 生成唯一 /etc/caddy/sites/vaultwarden.caddy。中断时保留目录，先核对容器和站点，切勿重装覆盖。
 
 ## 首次部署
 
-先把域名指到新服务器，放行公网 TCP 80 和 443。
+先把域名指到服务器，放行 TCP 80 和 443，限制仅管理员访问。新机先按 [ops](https://github.com/keepraw/ops#初始化服务器) 准备 Docker、Compose 和宿主 Caddy，另执行 `apt-get update && apt-get install -y rclone`。已有依赖跳过。执行以下命令，按提示输入域名。
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/keepraw/ops/main/host/bootstrap.sh -o /root/bootstrap.sh
-bash /root/bootstrap.sh
-systemctl is-active caddy
+curl -qfsSL https://raw.githubusercontent.com/keepraw/bit/main/Bitwarden.sh -o /root/Bitwarden.sh &&
+  bash /root/Bitwarden.sh install
 ```
 
-显示 `active` 后先限制入口仅管理员可访问。下载 `curl -fsSL https://raw.githubusercontent.com/keepraw/bit/main/Bitwarden.sh -o /root/Bitwarden.sh`，成功后执行 `bash /root/Bitwarden.sh install`。按提示输入域名和邮箱。
 - 成功：能通过自己的域名打开密码库并创建账户。
   随即在 /opt/vaultwarden 执行 `sed -i 's/^SIGNUPS_ALLOWED=true$/SIGNUPS_ALLOWED=false/' .env && docker compose up -d --no-deps vaultwarden`。用 `docker compose top vaultwarden` 和 `stat -c '%u:%g' data data/db.sqlite3` 核对身份和写入，确认注册已关闭再开放。
 - 失败：核对域名和端口，用 `journalctl -u caddy -n 50 --no-pager` 查看 Caddy 的报错。
 
 ## 升级
 
-先按[首次部署](#首次部署)只下载脚本，再升级正在运行的密码库：
+由 root 一键升级。脚本会先拉取最新镜像并验证摘要，再停服冷备。实际镜像没有变化时只补齐摘要，不重启。
 ```bash
-bash /root/Bitwarden.sh update
+curl -qfsSL https://raw.githubusercontent.com/keepraw/bit/main/Bitwarden.sh -o /root/Bitwarden.sh &&
+  bash /root/Bitwarden.sh update
 ```
 
 - 成功：显示 `update completed` 或 `already up to date`，客户端仍能登录和同步。
@@ -52,10 +52,10 @@ bash /root/Bitwarden.sh update
 13. 确认只显示 `vaultwarden-rollback:local` 再继续：`docker compose config --images vaultwarden`
 14. 启动密码库：`docker compose up -d --no-deps --pull never --wait --wait-timeout 180 vaultwarden`
 15. 验证登录、同步和附件后退出维护终端：`exit`
-16. 仅当第 6 步显示 `active` 时恢复定时备份：`systemctl start vaultwarden-backup.timer`
+16. 核对下方镜像摘要后，仅当第 6 步显示 `active` 时恢复定时备份：`systemctl start vaultwarden-backup.timer`
 
 - 成功：快照里的密码和附件都能打开。
-  以后要重新升级，先把镜像名改回保留目录中 `compose.yaml` 里的值。
+  回退后使用本机标签。恢复定时备份或重新升级前，将 `compose.yaml` 的镜像改成这次 `.image` 对应的原摘要，核对运行镜像 ID。只有本机 ID 时先找回匹配的原摘要。
 - 失败：保留快照和现场文件，不要启动其他版本。
   若第 5 步缺镜像且 `.image` 含 `@sha256:`，可用 `docker pull "$(cat "$snap.image")"` 取回后重做这一步。
   若只记录了 `sha256:` 编号，必须找回本机的旧镜像才能继续。
@@ -85,10 +85,7 @@ systemctl list-timers vaultwarden-backup.timer
 
 ## 恢复
 
-要在重装后的服务器上恢复密码库，先装好 [Docker 和 Compose](https://docs.docker.com/engine/install/)（用来运行密码库）。
-按[首次部署](#首次部署)中的 `host/bootstrap.sh` 装好宿主机 Caddy。
-安装 rclone：`apt-get update && apt-get install -y rclone`。
-按[首次部署](#首次部署)只下载脚本，不要运行安装。
+按[首次部署](#首次部署)准备宿主机与 rclone，只下载脚本（执行 curl，去掉末尾 `&&`），不要运行安装。
 目标目录必须不存在或为空，机器上不能有 Vaultwarden 容器（包括已停止的）。
 
 如需从远端下载，先按[备份](#备份)恢复专用授权和解密密钥，再执行其中的 `lsf` 命令查看文件。
@@ -99,7 +96,9 @@ rclone --config /etc/vaultwarden-backup/rclone.conf copyto 'd:data/bitwarden/<�
 - 成功：选中的文件出现在 `/root/` 下。
 - 失败：先核对远端名称和文件名。
 
-旧版标准 root 归档须在隔离空主机明确给下方命令追加 `--migrate-user`。它只改变解包副本的身份和内部端口，保留原归档和启动前副本。切换前验证解密和附件，失败则停新服务并恢复旧机原镜像与原库。
+恢复使用归档内的固定摘要。若旧归档只有 `latest`，需在归档旁放置同名追加 `.image` 的文件，内容为当时的 `vaultwarden/server@sha256:…`。没有可信摘要时停止，不猜版本。含自带 Caddy 的双服务归档需先离线迁移。
+
+旧版单服务 root 归档须在隔离空主机明确给下方命令追加 `--migrate-user`。它只改变解包副本的身份和内部端口，保留原归档和启动前副本。切换前验证解密和附件，失败则停新服务并恢复旧机原镜像与原库。
 从本机文件恢复时，把 `<备份绝对路径>` 换成选定的 `.tar.gz` 文件的完整路径：
 ```bash
 bash /root/Bitwarden.sh restore-config '<备份绝对路径>'

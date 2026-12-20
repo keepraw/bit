@@ -8,6 +8,10 @@ umask 022
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 SELF="$PROJECT_ROOT/tests/update.sh"
 
+printf -v old_ref 'vaultwarden/server@sha256:%064d' 1
+printf -v new_ref 'vaultwarden/server@sha256:%064d' 2
+export old_ref new_ref
+
 # This is the two-service layout emitted by the previous installer.
 legacy_files() {
   local dir=$1
@@ -74,7 +78,6 @@ if [[ "${1:-}" == --worker ]]; then
     if [[ $* == "-c %u:%g $INSTALL_DIR/data" ]]; then echo 10810:10810
     else command stat "$@"; fi
   }
-  load_os_release() { event os-check; }
   install_base_packages() { event install-packages; }
   install_docker() { event install-docker; }
   CADDY_MAIN="$case_dir/host/Caddyfile"
@@ -84,7 +87,7 @@ if [[ "${1:-}" == --worker ]]; then
   SYSTEMD_DIR="$case_dir/host/units"
   mkdir -p "$case_dir/host/sites" "$SYSTEMD_DIR"
   printf 'import sites/*.caddy\n' > "$CADDY_MAIN"
-  port_is_in_use() { event "port $1"; [[ "$1" == 8100 && "$scenario" == host-port-busy ]]; }
+  ss() { event "port $*"; if [[ $scenario == host-port-busy ]]; then echo LISTEN; fi; }
   caddy() {
     event "caddy $*"
     [[ "$*" == "validate --adapter caddyfile --config $CADDY_MAIN" ]] || return 99
@@ -92,8 +95,7 @@ if [[ "${1:-}" == --worker ]]; then
   systemctl() {
     event "systemctl $*"
     case "$*" in
-      'cat caddy.service') [[ "$scenario" != *missing-caddy ]] ;;
-      'is-active --quiet caddy') [[ -f "$case_dir/host/active" ]] ;;
+      'is-active --quiet caddy') [[ -f "$case_dir/host/active" && $scenario != *missing-caddy ]] ;;
       'reload caddy')
         [[ -f "$case_dir/host/active" ]] || return 33 ;;
       daemon-reload) event install-backup; [[ "$scenario" != restore-timer-fails ]] ;;
@@ -153,6 +155,17 @@ MOCK
     event "docker $*"
     case "$1" in
       info) return 0 ;;
+      pull)
+        [[ $2 == vaultwarden/server:latest ]] || return 99
+        case $scenario in
+          pull-fails) echo "Digest: ${new_ref#*@}"; return 20 ;;
+          bad-digest) echo "Digest: sha256:bad" ;;
+          missing-digest) echo "No digest" ;;
+          host-update)
+            if [[ ! -f $INSTALL_DIR/compose.yaml ]]; then echo "Digest: ${old_ref#*@}"
+            else echo "Digest: ${new_ref#*@}"; fi ;;
+          *) echo "Digest: ${new_ref#*@}" ;;
+        esac ;;
       ps)
         [[ "$2" == -a ]] || return 99
         case "$scenario" in
@@ -186,12 +199,12 @@ MOCK
         ;;
       image)
         if [[ "$4" == *RepoDigests* ]]; then
-          if [[ "$scenario" == fallback-image ]]; then
-            printf 'sha256:old\n'
-          else
-            printf 'vaultwarden/server@sha256:old\n'
-          fi
-        elif [[ "$scenario" == up-to-date ]]; then
+          echo "other/server@${new_ref#*@}"
+          if [[ "$scenario" != fallback-image ]]; then echo "$old_ref"; fi
+        elif [[ $5 == "$old_ref" ]]; then
+          if [[ $scenario == mismatched-pin ]]; then echo sha256:unexpected; else echo sha256:old; fi
+        elif [[ $5 != "$new_ref" ]]; then return 99
+        elif [[ "$scenario" == up-to-date || $scenario == already-pinned ]]; then
           printf 'sha256:old\n'
         else
           printf 'sha256:new\n'
@@ -208,7 +221,7 @@ MOCK
         if [[ "$1" == --project-directory ]]; then
           if [[ "$3" == -f && "${daily:-no}" == yes ]]; then file=$4; shift 4
           else
-            [[ ! -v DOMAIN && ! -v ACME_EMAIL && ! -v SIGNUPS_ALLOWED ]] || return 98
+            [[ ! -v DOMAIN && ! -v SIGNUPS_ALLOWED ]] || return 98
             [[ "$3" == --env-file && "$4" == "$INSTALL_DIR/.env" && "$5" == -f ]] || return 98
             file=$6; shift 6
           fi
@@ -221,10 +234,14 @@ MOCK
             [[ "$scenario" != invalid-config ]] || return 10
             case "${2:-}" in
               --format)
-                if grep -Fxq '    user: "10810:10810"' "$file"; then
-                  echo '{"services":{"vaultwarden":{"user":"10810:10810"}}}'
+                if [[ $layout == old ]]; then
+                  echo '{"services":{"vaultwarden":{},"caddy":{}}}'
+                elif grep -Fxq '    user: "10810:10810"' "$file"; then
+                  printf '{"services":{"vaultwarden":{"user":"10810:10810","image":"%s"}}}\n' "$(awk '/^    image:/ {print $2}' "$file")"
                 else echo '{"services":{"vaultwarden":{}}}'; fi ;;
-              --images) printf 'vaultwarden/server:latest\n' ;;
+              --images)
+                if [[ $scenario == wrong-draft ]]; then echo vaultwarden/server:latest
+                else awk '/^    image:/ {print $2}' "$file"; fi ;;
               --services) printf 'vaultwarden\n'; if [[ "$layout" == old ]]; then printf 'caddy\n'; fi ;;
             esac
             ;;
@@ -314,14 +331,17 @@ MOCK
     restore-*)
       src="$case_dir/archive source"
       archive="$case_dir/trusted backup.tar.gz"
-      legacy_files "$src"
       members=(.env compose.yaml data)
-      if [[ "$scenario" == restore-old* ]]; then
-        sed -i 's|image: vaultwarden/server:latest|image: vaultwarden/server:test-pinned|' "$src/compose.yaml"
-        members+=(Caddyfile)
-      else
-        write_compose_files "$src" vault.example.com admin@example.com false
-      fi
+      mkdir -p "$src"
+      write_compose_files "$src" vault.example.com false "$old_ref"
+      case $scenario in
+        restore-two-service) legacy_files "$src"; members+=(Caddyfile) ;;
+        restore-old*)
+          sed -i -e '/^    user:/d; /^      ROCKET_PORT:/d; /^      UMASK:/d; s/8100:8080/8100:80/' "$src/compose.yaml" ;;
+        restore-floating*)
+          sed -i "s|$old_ref|vaultwarden/server:latest|" "$src/compose.yaml"
+          if [[ $scenario == restore-floating-with-digest ]]; then echo "$old_ref" > "$archive.image"; fi ;;
+      esac
       mkdir -p "$src/data/attachments" "$src/data/sends"
       for name in db.sqlite3 db.sqlite3-wal db.sqlite3-shm attachments/item sends/item rsa_key.pem; do
         printf 'fixture: %s\n' "$name" > "$src/data/$name"
@@ -345,7 +365,11 @@ MOCK
     if [[ "$scenario" == update-rejects-legacy ]]; then
       legacy_files "$INSTALL_DIR"
     else
-      write_compose_files "$INSTALL_DIR" vault.example.com admin@example.com false
+      image=vaultwarden/server:latest
+      if [[ $scenario == already-pinned ]]; then image=$new_ref; fi
+      if [[ $scenario == update || $scenario == mismatched-pin ]]; then image=$old_ref; fi
+      if [[ $scenario == custom-image ]]; then image=other/server:latest; fi
+      write_compose_files "$INSTALL_DIR" vault.example.com false "$image"
     fi
     printf 'original-data\n' > "$INSTALL_DIR/data/db.sqlite3"
     if [[ $scenario == root-compose ]]; then sed -i '/^    user:/d' "$INSTALL_DIR/compose.yaml"; fi
@@ -389,7 +413,7 @@ same_config() {
   done
 }
 
-for scenario in root-container root-compose update auto-update upgrade-alias spaces fallback-image up-to-date pull-fails backup-fails \
+for scenario in mismatched-pin already-pinned bad-digest missing-digest wrong-draft custom-image root-container root-compose update auto-update upgrade-alias spaces fallback-image up-to-date pull-fails backup-fails \
   backup-interrupted restart-fails stop-fails unhealthy lock-busy invalid-directory wrong-mount stopped \
   external-database old-compose invalid-config no-container missing-install update-rejects-legacy \
   auto-install install-existing help invalid-command; do
@@ -402,7 +426,7 @@ for scenario in root-container root-compose update auto-update upgrade-alias spa
     status=$?
   fi
   case "$scenario" in
-    update|auto-update|upgrade-alias|spaces|fallback-image|up-to-date|auto-install|help) expected=0 ;;
+    already-pinned|update|auto-update|upgrade-alias|spaces|fallback-image|up-to-date|auto-install|help) expected=0 ;;
     pull-fails) expected=20 ;;
     stop-fails) expected=21 ;;
     backup-fails|restart-fails) expected=22 ;;
@@ -425,12 +449,13 @@ for scenario in root-container root-compose update auto-update upgrade-alias spa
 
   case "$scenario" in
     update|auto-update|upgrade-alias|spaces|fallback-image|unhealthy)
-      same_config
+      cmp "$case_dir/original/.env" "$case_dir/install/.env"
+      sed "s|^    image: .*|    image: $new_ref|" "$case_dir/original/compose.yaml" | cmp - "$case_dir/install/compose.yaml"
       [[ ${#archives[@]} -eq 1 && ${#image_files[@]} -eq 1 ]] || die "$scenario is missing its backup"
       if [[ "$scenario" == fallback-image ]]; then
         contains "${image_files[0]}" 'sha256:old'
       else
-        contains "${image_files[0]}" 'vaultwarden/server@sha256:old'
+        contains "${image_files[0]}" "$old_ref"
       fi
       tar -xOzf "${archives[0]}" data/db.sqlite3 > "$case_dir/saved-data"
       contains "$case_dir/saved-data" original-data
@@ -439,12 +464,12 @@ for scenario in root-container root-compose update auto-update upgrade-alias spa
         tar -xOzf "${archives[0]}" "$file" > "$case_dir/saved-config"
         cmp -- "$case_dir/original/$file" "$case_dir/saved-config" || die "Bad backup: $file"
       done
-      contains "$events" 'compose pull vaultwarden'
+      contains "$events" 'docker pull vaultwarden/server:latest'
       contains "$events" 'compose stop vaultwarden'
       contains "$events" 'compose up -d --no-deps --pull never --wait --wait-timeout 180 vaultwarden'
       absent "$events" 'compose start'
-      order=$(grep -E '^compose (pull|stop|up)|^tar$' "$events")
-      [[ "$order" == $'compose pull vaultwarden\ncompose stop vaultwarden\ntar\ncompose up -d --no-deps --pull never --wait --wait-timeout 180 vaultwarden' ]] || die "Unsafe update order"
+      order=$(grep -E '^docker pull |^compose (stop|up)|^tar$' "$events")
+      [[ "$order" == $'docker pull vaultwarden/server:latest\ncompose stop vaultwarden\ntar\ncompose up -d --no-deps --pull never --wait --wait-timeout 180 vaultwarden' ]] || die "Unsafe update order"
       if [[ "$scenario" == unhealthy ]]; then contains "$case_dir/output" 'Pre-update backup:'; fi
       ;;
     stop-fails|backup-fails|backup-interrupted|restart-fails)
@@ -460,7 +485,11 @@ for scenario in root-container root-compose update auto-update upgrade-alias spa
       contains "$case_dir/install/data/db.sqlite3" original-data
       ;;
     auto-install)
-      contains "$events" install-packages
+      absent "$events" install-packages
+      absent "$events" install-docker
+      contains "$case_dir/install/compose.yaml" "$new_ref"
+      absent "$case_dir/install/.env" 'ACME_EMAIL'
+      contains "$events" 'compose up -d --pull never'
       contains "$events" install-backup
       contains "$case_dir/install/.env" 'SIGNUPS_ALLOWED=false'
       absent "$events" lock
@@ -473,8 +502,11 @@ for scenario in root-container root-compose update auto-update upgrade-alias spa
       [[ ${#archives[@]} -eq 0 ]] || die "$scenario unexpectedly created a backup"
       absent "$events" 'compose stop'
       absent "$events" 'compose up -d'
-      if [[ "$scenario" != invalid-directory && "$scenario" != missing-install ]]; then same_config; fi
-      if [[ "$scenario" == up-to-date ]]; then contains "$case_dir/output" 'already up to date'; fi
+      if [[ "$scenario" == up-to-date ]]; then
+        contains "$case_dir/output" 'already up to date'
+        contains "$case_dir/install/compose.yaml" "$new_ref"
+        cmp "$case_dir/original/.env" "$case_dir/install/.env"
+      elif [[ "$scenario" != invalid-directory && "$scenario" != missing-install ]]; then same_config; fi
       ;;
   esac
 
@@ -482,11 +514,11 @@ for scenario in root-container root-compose update auto-update upgrade-alias spa
     if [[ "$scenario" == invalid-directory ]]; then
       contains "$case_dir/output" "/compose.yaml. Refusing to update an unrecognized deployment."
     else
-      contains "$case_dir/output" "This is a legacy layout. This version no longer supports it. Use 'migrate-caddy' from this repository's history."
+      contains "$case_dir/output" "Expected only Vaultwarden."
     fi
     cmp -- "$case_dir/before-update.tar" "$case_dir/after-update.tar" || die "$scenario changed the deployment directory"
-    absent "$events" lock
-    if grep '^docker ' "$events" | grep -Ev '^docker (info|compose version|compose up --help|compose .* config --(services|quiet))$'; then
+    if [[ $scenario == invalid-directory ]]; then absent "$events" lock; fi
+    if grep '^docker ' "$events" | grep -Ev '^docker (info|compose version|compose up --help|compose .* config --format json)$'; then
       die "$scenario ran an unexpected Docker command"
     fi
   fi
@@ -500,8 +532,9 @@ for scenario in root-container root-compose update auto-update upgrade-alias spa
     absent "$events" rclone
   fi
   case "$scenario" in
-    root-compose|root-container|lock-busy|invalid-directory|wrong-mount|stopped|external-database|old-compose|invalid-config|no-container|missing-install|install-existing|invalid-command)
+    mismatched-pin|custom-image|root-compose|root-container|lock-busy|invalid-directory|wrong-mount|stopped|external-database|old-compose|invalid-config|no-container|missing-install|install-existing|invalid-command)
       absent "$events" 'compose pull'
+      absent "$events" 'docker pull'
       ;;
   esac
   passed=$((passed + 1))
@@ -516,7 +549,7 @@ ordered_events() {
 }
 
 for scenario in host-daily host-daily-link host-no-config host-setup host-setup-bad host-setup-denied host-update host-missing-caddy host-port-busy \
-  restore-old restore-old-no-consent restore-empty restore-no-remote restore-not-empty restore-stopped-container restore-standalone-container restore-retagged-container \
+  restore-floating restore-floating-with-digest restore-two-service restore-old restore-old-no-consent restore-empty restore-no-remote restore-not-empty restore-stopped-container restore-standalone-container restore-retagged-container \
   restore-incomplete restore-no-db restore-corrupt restore-extract-fails restore-copy-fails restore-pull-fails restore-up-fails restore-timer-fails restore-timeout; do
   case_dir="$test_root/$scenario"
   mkdir -p "$case_dir"
@@ -525,7 +558,7 @@ for scenario in host-daily host-daily-link host-no-config host-setup host-setup-
   dir="$case_dir/install"; host="$case_dir/host"; events="$case_dir/events"
   site="$host/sites/vaultwarden.caddy"
   case "$scenario" in
-    host-daily|host-setup|host-no-config|host-update|restore-old|restore-empty|restore-no-remote) expected=0 ;;
+    host-daily|host-setup|host-no-config|host-update|restore-floating-with-digest|restore-old|restore-empty|restore-no-remote) expected=0 ;;
     restore-up-fails) expected=23 ;;
     restore-extract-fails|restore-copy-fails) expected=22 ;;
     restore-pull-fails) expected=20 ;;
@@ -587,8 +620,9 @@ for scenario in host-daily host-daily-link host-no-config host-setup host-setup-
         [[ $(stat -c %a "${files[0]}") == 600 ]] || die "Backup permissions"
       else
         files=("$dir"/backups/vaultwarden-upgrade-*.tar.gz)
-        contains "${files[0]}.image" 'vaultwarden/server@sha256:old'
-        cmp -- "$dir/compose.yaml" "$case_dir/original-compose" || die "Update rewrote new Compose"
+        contains "${files[0]}.image" "$old_ref"
+        contains "$dir/compose.yaml" "$new_ref"
+        tar -xOzf "${files[0]}" compose.yaml | cmp - "$case_dir/original-compose"
         [[ ! -e "$site" ]] || die "Normal update installed a site"
       fi
       [[ ${#files[@]} == 1 ]] || die "Missing new archive"
@@ -600,16 +634,23 @@ for scenario in host-daily host-daily-link host-no-config host-setup host-setup-
       [[ ! -e "$dir" && ! -e "$site" ]] || die "$scenario created deployment files"
       if [[ "$scenario" == host-missing-caddy ]]; then contains "$case_dir/output" 'host/bootstrap.sh'; fi ;;
     restore-*)
+      absent "$events" "docker pull vaultwarden/server:latest"
       src="$case_dir/archive source"
       if [[ "$status" != 0 ]]; then contains "$case_dir/output" 'Restore stopped while'; fi
       case "$scenario" in
         restore-incomplete|restore-corrupt|restore-no-db|restore-stopped-container|restore-standalone-container|restore-retagged-container|restore-not-empty)
           [[ ! -e "$dir/.env" && ! -e "$dir/data" && ! -e "$site" ]] || die "Changed target on preflight failure"
-          absent "$events" 'compose up'
+          absent "$events" 'compose up -d'
           if [[ "$scenario" == *container ]]; then contains "$case_dir/output" "Use 'update'."; fi
           if [[ "$scenario" == restore-not-empty ]]; then contains "$dir/.keep" keep; fi ;;
+        restore-two-service|restore-floating)
+          absent "$events" 'compose up -d'
+          absent "$events" 'compose pull'
+          absent "$events" 'docker pull'
+          cmp "$src/compose.yaml" "$dir/compose.yaml"
+          diff -r "$src/data" "$dir/data" ;;
         restore-old-no-consent)
-          absent "$events" 'compose up'
+          absent "$events" 'compose up -d'
           absent "$events" 'migrate-copy'
           contains "$case_dir/output" 'Expected non-root Compose identity'
           diff -r -- "$src/data" "$dir/data" || die "Changed original data" ;;
@@ -626,7 +667,7 @@ for scenario in host-daily host-daily-link host-no-config host-setup host-setup-
           mkdir "$case_dir/copy"
           tar -xzf "${copies[0]}" -C "$case_dir/copy"
           diff -r -- "$src/data" "$case_dir/copy/data" || die "Incomplete pre-start copy"
-          if [[ "$scenario" == restore-old ]]; then contains "$dir/compose.yaml" 'vaultwarden/server:test-pinned'
+          if [[ "$scenario" == restore-old || $scenario == restore-floating-with-digest ]]; then contains "$dir/compose.yaml" "$old_ref"
           else cmp -- "$src/compose.yaml" "$dir/compose.yaml" || die "Rewrote restored modern Compose"; fi
           absent "$events" 'layout:old up'
           if [[ "$status" == 0 ]]; then
